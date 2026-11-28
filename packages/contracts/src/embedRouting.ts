@@ -59,11 +59,13 @@ export const EmbedReadyMessage = Schema.Struct({
 export type EmbedReadyMessage = typeof EmbedReadyMessage.Type;
 
 export const EMBED_NUMBER_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as const;
+const EMBED_HOST_KEYS = [...EMBED_NUMBER_KEYS, "e", "E", "I"] as const;
 
-export const EmbedNumberKeyMessage = Schema.Struct({
+export const EmbedHostKeyMessage = Schema.Struct({
   type: Schema.Literal(EMBED_KEY_MESSAGE),
-  key: Schema.Literals(EMBED_NUMBER_KEYS),
+  key: Schema.Literals(EMBED_HOST_KEYS),
   meta: Schema.Boolean,
   ctrl: Schema.Boolean,
+  shift: Schema.Boolean,
 });
-export type EmbedNumberKeyMessage = typeof EmbedNumberKeyMessage.Type;
+export type EmbedHostKeyMessage = typeof EmbedHostKeyMessage.Type;

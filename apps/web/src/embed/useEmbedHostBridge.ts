@@ -1,5 +1,5 @@
 import { EMBED_KEY_MESSAGE } from "@t3tools/contracts";
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
 
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import { isMacPlatform } from "../lib/utils";
@@ -28,7 +28,7 @@ import { applyEmbedHostVoice, readEmbedHostVoiceMessage } from "./embedHostVoice
 import { watchEmbedUploads } from "./embedUploads";
 import {
   EMBED_COMPOSER_FOCUS_MESSAGE,
-  embedNumberKey,
+  embedHostKey,
   isEmbedPath,
   pressedHostChord,
   readEmbedAudienceMessage,
@@ -82,6 +82,37 @@ function opensStockClient(url: URL): boolean {
 }
 
 export function useEmbedHostBridge(origin: string, framed: boolean, threadId: string | null): void {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the capture keydown listener before child shortcut effects attach
+  useLayoutEffect(() => {
+    const mac = isMacPlatform(navigator.platform);
+    const onKeyDown = (event: KeyboardEvent) => {
+      const controlsKey = embedControlsKey();
+      if (controlsKey !== null && pressedHostChord(event, controlsKey, mac)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (!event.repeat) toggleEmbedControls();
+        return;
+      }
+      const hostKey = embedHostKey(event, mac);
+      if (hostKey !== null) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (!event.repeat) postToEmbedHost(hostKey);
+        return;
+      }
+      const key = reservedEmbedChord(event, mac);
+      if (key === null) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.repeat) return;
+      if (clearsView(key)) requestEmbedClear();
+      else postToEmbedHost({ type: EMBED_KEY_MESSAGE, key });
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, []);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- connects the host channel and window listeners for the embed's lifetime
   useEffect(() => {
     const channel = channelForSpot({ origin, framed });
@@ -128,29 +159,6 @@ export function useEmbedHostBridge(origin: string, framed: boolean, threadId: st
     };
     const early = takeEarlyEmbedTheme();
     if (early !== null) onMessage(early);
-    const onKeyDown = (event: KeyboardEvent) => {
-      const controlsKey = embedControlsKey();
-      if (controlsKey !== null && pressedHostChord(event, controlsKey, mac)) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        if (!event.repeat) toggleEmbedControls();
-        return;
-      }
-      const numberKey = embedNumberKey(event);
-      if (numberKey !== null) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        if (!event.repeat) postToEmbedHost(numberKey);
-        return;
-      }
-      const key = reservedEmbedChord(event, mac);
-      if (key === null) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      if (event.repeat) return;
-      if (clearsView(key)) requestEmbedClear();
-      else postToEmbedHost({ type: EMBED_KEY_MESSAGE, key });
-    };
     const onClick = (event: MouseEvent) => {
       const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
       if (anchor?.querySelector("[data-rails-link-gone]")) {
@@ -167,7 +175,6 @@ export function useEmbedHostBridge(origin: string, framed: boolean, threadId: st
       openThroughEmbedHost(url.href, tab && isEmbedRailsUrl(url.href));
     };
     window.addEventListener("message", onMessage);
-    window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("click", onClick, true);
     window.addEventListener("auxclick", onClick, true);
     window.addEventListener("focusin", onFocusChange);
@@ -176,7 +183,6 @@ export function useEmbedHostBridge(origin: string, framed: boolean, threadId: st
     window.addEventListener("blur", onFocusChange);
     return () => {
       window.removeEventListener("message", onMessage);
-      window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("click", onClick, true);
       window.removeEventListener("auxclick", onClick, true);
       window.removeEventListener("focusin", onFocusChange);

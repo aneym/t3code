@@ -1,7 +1,7 @@
 import {
   EMBED_KEY_MESSAGE,
   EMBED_NUMBER_KEYS,
-  type EmbedNumberKeyMessage,
+  type EmbedHostKeyMessage,
   type EmbedReadyMessage,
   type EmbedRouteRefusedMessage,
 } from "@t3tools/contracts";
@@ -121,7 +121,7 @@ export type EmbedOutboundMessage =
   | (EmbedPairResult & { readonly type: typeof EMBED_PAIR_RESULT_MESSAGE })
   | (EmbedConnectionReport & { readonly type: typeof EMBED_CONNECTION_MESSAGE })
   | EmbedRouteRefusedMessage
-  | EmbedNumberKeyMessage
+  | EmbedHostKeyMessage
   | (EmbedSendMark & {
       readonly type: typeof EMBED_SEND_MARK_MESSAGE;
       readonly thread: string;
@@ -331,12 +331,41 @@ export function reservedEmbedChord(event: KeyboardEvent, mac: boolean): string |
   return LETTER_CHORDS[event.code] ?? null;
 }
 
-export function embedNumberKey(event: KeyboardEvent): EmbedNumberKeyMessage | null {
-  if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return null;
-  const key = EMBED_NUMBER_KEYS.find((digit) => event.code === `Digit${digit}`);
-  return key === undefined
-    ? null
-    : { type: EMBED_KEY_MESSAGE, key, meta: event.metaKey, ctrl: event.ctrlKey };
+export function embedHostKey(event: KeyboardEvent, mac: boolean): EmbedHostKeyMessage | null {
+  if (event.isComposing || event.keyCode === 229 || event.altKey) return null;
+  if ((event.metaKey || event.ctrlKey) && !event.shiftKey) {
+    const digit = EMBED_NUMBER_KEYS.find((key) => event.code === `Digit${key}`);
+    if (digit !== undefined) {
+      return {
+        type: EMBED_KEY_MESSAGE,
+        key: digit,
+        meta: event.metaKey,
+        ctrl: event.ctrlKey,
+        shift: false,
+      };
+    }
+  }
+  const mod = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  if (!mod) return null;
+  if (event.code === "KeyE") {
+    return {
+      type: EMBED_KEY_MESSAGE,
+      key: event.shiftKey ? "E" : "e",
+      meta: event.metaKey,
+      ctrl: event.ctrlKey,
+      shift: event.shiftKey,
+    };
+  }
+  if (event.code === "KeyI" && event.shiftKey) {
+    return {
+      type: EMBED_KEY_MESSAGE,
+      key: "I",
+      meta: event.metaKey,
+      ctrl: event.ctrlKey,
+      shift: true,
+    };
+  }
+  return null;
 }
 
 export function normalizeEmbedOrigins(entries: ReadonlyArray<string>): ReadonlySet<string> {
