@@ -32,6 +32,55 @@ const RATE_LIMIT_ERROR = errorPayload(
 const INVALID_ARGUMENT_ERROR = errorPayload(
   "Error 400, Message: Request contains an invalid argument., Status: INVALID_ARGUMENT, Details: []",
 );
+const encodeVarint = (value: number): Buffer => {
+  const out: Array<number> = [];
+  let n = value;
+  while (n >= 0x80) {
+    out.push((n & 0x7f) | 0x80);
+    n = Math.floor(n / 128);
+  }
+  out.push(n);
+  return Buffer.from(out);
+};
+const pbBytes = (fieldNumber: number, content: Buffer | string): Buffer => {
+  const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+  return Buffer.concat([encodeVarint(fieldNumber * 8 + 2), encodeVarint(bytes.length), bytes]);
+};
+const cortexErrorStep = (fields: {
+  userMessage?: string;
+  shortError?: string;
+  fullError?: string;
+  stepId?: string;
+}): Buffer => {
+  const detail = Buffer.concat([
+    ...(fields.userMessage ? [pbBytes(1, fields.userMessage)] : []),
+    ...(fields.shortError ? [pbBytes(2, fields.shortError)] : []),
+    ...(fields.fullError ? [pbBytes(3, fields.fullError)] : []),
+    ...(fields.stepId ? [pbBytes(6, fields.stepId)] : []),
+  ]);
+  return pbBytes(24, pbBytes(3, detail));
+};
+const GATEWAY_INVALID_ARGUMENT_ERROR = cortexErrorStep({
+  userMessage:
+    "Please ensure that function call turn comes immediately after a user turn or after a function response turn.",
+  shortError:
+    "INVALID_ARGUMENT (code 400): Please ensure that function call turn comes immediately after a user turn or after a function response turn.",
+  fullError:
+    "INVALID_ARGUMENT (code 400): Please ensure that function call turn comes immediately after a user turn or after a function response turn.",
+  stepId: "d7ede9fd-87f9-429a-a84d-a7a6f31bb1d8-1461",
+});
+const AGENT_EXECUTOR_STEP_ERROR = cortexErrorStep({
+  userMessage: "Agent execution terminated due to error.",
+  shortError:
+    "agent executor error: expected pending tool step at index 105, got status CORTEX_STEP_STATUS_CANCELED",
+  fullError:
+    "agent executor error: expected pending tool step at index 105, got status CORTEX_STEP_STATUS_CANCELED\n(1) attached stack trace\n  -- stack trace:",
+  stepId: "41420c67-af6a-49a3-8f88-518266b8ad84-112",
+});
+const GATEWAY_RATE_LIMIT_ERROR = cortexErrorStep({
+  shortError: "RESOURCE_EXHAUSTED (code 429): Rate limit exceeded.",
+});
+const OPAQUE_ERROR = Buffer.from([0x08, 0x11, 0x20, 0x03]);
 // The model's reply quoting the agent's quota notice is an ordinary planner response.
 const QUOTED_NOTICE = Buffer.from(
   "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 1 hour.",
@@ -127,6 +176,56 @@ describe("watchAntigravityPromptOutcome", () => {
           message: "Request contains an invalid argument.",
           code: "INVALID_ARGUMENT",
           retryable: false,
+        },
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, GATEWAY_INVALID_ARGUMENT_ERROR],
+        ]),
+        {
+          class: "provider_error",
+          message:
+            "Please ensure that function call turn comes immediately after a user turn or after a function response turn.",
+          code: "INVALID_ARGUMENT",
+          retryable: false,
+        },
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, AGENT_EXECUTOR_STEP_ERROR],
+        ]),
+        {
+          class: "provider_error",
+          code: null,
+          message:
+            "agent executor error: expected pending tool step at index 105, got status CORTEX_STEP_STATUS_CANCELED",
+          retryable: null,
+        },
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, GATEWAY_RATE_LIMIT_ERROR],
+        ]),
+        {
+          class: "usage_limit",
+          message: "Rate limit exceeded.",
+          code: "RESOURCE_EXHAUSTED",
+          retryable: true,
+        },
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, OPAQUE_ERROR],
+        ]),
+        {
+          class: "provider_error",
+          code: null,
+          message: "Antigravity stopped this turn because of an error.",
+          retryable: null,
         },
       );
       // A completed tool keeps its usage, and the turn still fails.

@@ -20,6 +20,11 @@ const ERROR_STEP_TYPE = 17;
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // The Go harness's rendering of a Google API error, as the agent's api_errors.py reads it.
 const API_ERROR = /Error (\d{3}), Message: (.+?), Status: ([A-Z_]+)/s;
+// Gateway / Cortex error rendering, e.g. `INVALID_ARGUMENT (code 400): <message>`.
+const STATUS_CODE_ERROR = /\b([A-Z][A-Z0-9_]+)\s*\(code\s+(\d{3})\):\s*([^\r\n\x00-\x1f]+)/;
+const EXECUTOR_ERROR = /\bagent executor error:\s*([^\r\n\x00-\x1f]+)/;
+const MAX_SURFACED_ERROR_CHARS = 500;
+const GENERIC_HARNESS_ERROR = "Agent execution terminated due to error.";
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 const RESET_TIMESTAMP = /\bquotaResetTimeStamp:([^\s\]]+)/;
 const RESET_DELAY = /\bquotaResetDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]])/;
@@ -103,45 +108,188 @@ function resetAtFrom(text: string, now: DateTime.Utc): string | undefined {
   return delayMs > 0 ? DateTime.formatIso(DateTime.add(now, { milliseconds: delayMs })) : undefined;
 }
 
+interface ProtobufField {
+  readonly fieldNumber: number;
+  readonly wireType: number;
+  readonly bytes: Uint8Array | null;
+}
+
+function decodeProtobufFields(bytes: Uint8Array): ReadonlyArray<ProtobufField> | undefined {
+  const fields: Array<ProtobufField> = [];
+  let offset = 0;
+  const readVarint = (): number | undefined => {
+    let value = 0;
+    let shift = 0;
+    while (offset < bytes.length && shift <= 49) {
+      const byte = bytes[offset++]!;
+      value += (byte & 0x7f) * 2 ** shift;
+      if ((byte & 0x80) === 0) return value;
+      shift += 7;
+    }
+    return undefined;
+  };
+  while (offset < bytes.length) {
+    const tag = readVarint();
+    if (tag === undefined || tag <= 0) return undefined;
+    const fieldNumber = Math.floor(tag / 8);
+    const wireType = tag & 7;
+    if (fieldNumber <= 0) return undefined;
+    if (wireType === 0) {
+      if (readVarint() === undefined) return undefined;
+      fields.push({ fieldNumber, wireType, bytes: null });
+    } else if (wireType === 1) {
+      if (offset + 8 > bytes.length) return undefined;
+      offset += 8;
+      fields.push({ fieldNumber, wireType, bytes: null });
+    } else if (wireType === 2) {
+      const length = readVarint();
+      if (length === undefined) return undefined;
+      if (offset + length > bytes.length) {
+        fields.push({ fieldNumber, wireType, bytes: bytes.subarray(offset) });
+        break;
+      }
+      fields.push({ fieldNumber, wireType, bytes: bytes.subarray(offset, offset + length) });
+      offset += length;
+    } else if (wireType === 5) {
+      if (offset + 4 > bytes.length) return undefined;
+      offset += 4;
+      fields.push({ fieldNumber, wireType, bytes: null });
+    } else {
+      return undefined;
+    }
+  }
+  return fields;
+}
+
+interface DecodedErrorStep {
+  readonly userMessage?: string;
+  readonly shortError?: string;
+  readonly fullError?: string;
+}
+
+function decodeErrorStep(payload: Uint8Array | null): DecodedErrorStep | undefined {
+  if (payload === null || payload.length === 0) return undefined;
+  const topFields = decodeProtobufFields(payload);
+  if (topFields === undefined) return undefined;
+  const errorStepBytes = topFields.find((f) => f.fieldNumber === 24 && f.bytes !== null)?.bytes;
+  if (errorStepBytes == null) return undefined;
+  const stepFields = decodeProtobufFields(errorStepBytes);
+  const detailBytes = stepFields?.find((f) => f.fieldNumber === 3 && f.bytes !== null)?.bytes;
+  if (detailBytes == null) return undefined;
+  const detailFields = decodeProtobufFields(detailBytes);
+  if (detailFields === undefined) return undefined;
+  const decoder = new TextDecoder();
+  const fieldText = (num: number): string | undefined => {
+    const bytes = detailFields.find((f) => f.fieldNumber === num && f.bytes !== null)?.bytes;
+    if (bytes == null || bytes.length === 0) return undefined;
+    const text = decoder.decode(bytes).trim();
+    return text.length > 0 ? text : undefined;
+  };
+  const userMessage = fieldText(1);
+  const shortError = fieldText(2) ?? fieldText(9);
+  const fullError = fieldText(3);
+  if (userMessage === undefined && shortError === undefined && fullError === undefined) {
+    return undefined;
+  }
+  return {
+    ...(userMessage !== undefined ? { userMessage } : {}),
+    ...(shortError !== undefined ? { shortError } : {}),
+    ...(fullError !== undefined ? { fullError } : {}),
+  };
+}
+
+interface ParsedApiError {
+  readonly httpStatus: string;
+  readonly message: string;
+  readonly status: string;
+}
+
+function parseApiError(text: string): ParsedApiError | undefined {
+  const legacy = API_ERROR.exec(text);
+  if (legacy !== null) {
+    return {
+      httpStatus: legacy[1]!,
+      message: legacy[2]!.trim(),
+      status: legacy[3]!,
+    };
+  }
+  const statusCode = STATUS_CODE_ERROR.exec(text);
+  if (statusCode !== null) {
+    return {
+      status: statusCode[1]!,
+      httpStatus: statusCode[2]!,
+      message: statusCode[3]!.trim(),
+    };
+  }
+  return undefined;
+}
+
+function cleanErrorLine(raw: string): string | undefined {
+  const firstLine = raw.split(/\r?\n|\(1\) attached stack trace/, 1)[0]?.trim() ?? "";
+  if (firstLine.length === 0) return undefined;
+  if (firstLine.length <= MAX_SURFACED_ERROR_CHARS) return firstLine;
+  return `${firstLine.slice(0, MAX_SURFACED_ERROR_CHARS - 1).trimEnd()}…`;
+}
+
+function fallbackErrorMessage(decoded: DecodedErrorStep | undefined, rawText: string): string {
+  const candidates = [
+    decoded?.shortError,
+    decoded?.fullError,
+    decoded?.userMessage && decoded.userMessage !== GENERIC_HARNESS_ERROR
+      ? decoded.userMessage
+      : undefined,
+    EXECUTOR_ERROR.exec(rawText)?.[0],
+  ];
+  for (const candidate of candidates) {
+    if (candidate === undefined) continue;
+    const cleaned = cleanErrorLine(candidate);
+    if (cleaned !== undefined && cleaned !== GENERIC_HARNESS_ERROR) return cleaned;
+  }
+  return "Antigravity stopped this turn because of an error.";
+}
+
 function turnFailure(
   stopReason: EffectAcpSchema.StopReason,
   step: LastStep | undefined,
   now: DateTime.Utc,
 ): OrchestrationV2ProviderFailure | undefined {
+  const decoded = step?.type === ERROR_STEP_TYPE ? decodeErrorStep(step.payload) : undefined;
   const errorText =
     step?.type === ERROR_STEP_TYPE
       ? new TextDecoder().decode(step.payload ?? new Uint8Array())
       : undefined;
   // The agent maps only the SDK's QUOTA_EXHAUSTED stop reason to `refusal`.
   if (errorText === undefined && stopReason !== "refusal") return undefined;
-  const text = errorText ?? "";
-  const apiError = API_ERROR.exec(text);
+  const text = decoded
+    ? [decoded.shortError, decoded.fullError, decoded.userMessage].filter(Boolean).join("\n")
+    : (errorText ?? "");
+  const apiError = parseApiError(text);
   const pool = poolFailureDetail(
-    apiError?.[2] ?? text.split(/\r?\n/, 1)[0] ?? "",
-    apiError === null ? null : Number(apiError[1]),
+    apiError?.message ?? text.split(/\r?\n/, 1)[0] ?? "",
+    apiError === undefined ? null : Number(apiError.httpStatus),
     DateTime.toEpochMillis(now),
   );
   if (stopReason === "refusal" || QUOTA_EXHAUSTED.test(text) || pool !== undefined) {
     return makeProviderFailure({
       class: "usage_limit",
       message: pool?.message ?? "You have reached your Antigravity quota for this period.",
-      code: apiError?.[3] ?? "QUOTA_EXHAUSTED",
+      code: apiError?.status ?? "QUOTA_EXHAUSTED",
       retryable: true,
       resetAt: pool?.resetAt ?? resetAtFrom(text, now) ?? null,
     });
   }
-  if (apiError === null) {
+  if (apiError === undefined) {
     return makeProviderFailure({
       class: "provider_error",
-      message: "Antigravity stopped this turn because of an error.",
+      message: fallbackErrorMessage(decoded, errorText ?? ""),
     });
   }
-  const [, httpStatus, message, status] = apiError;
+  const { httpStatus, message, status } = apiError;
   const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
   return makeProviderFailure({
     class: rateLimited ? "usage_limit" : "provider_error",
-    message: message!.trim(),
-    code: status ?? null,
+    message,
+    code: status,
     retryable: rateLimited || Number(httpStatus) >= 500,
     resetAt: resetAtFrom(text, now) ?? null,
   });
