@@ -35,7 +35,6 @@ import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Tracer from "effect/Tracer";
-import * as TestClock from "effect/testing/TestClock";
 import type * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
@@ -1864,126 +1863,123 @@ it.effect("stopping the parent stops follow-up work on a task there that has its
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect.each([
-  { order: "sent", queuedFirst: false },
-  // Concurrent sends may be recorded here in the opposite order they run there.
-  { order: "recorded out of order", queuedFirst: true },
-])(
-  "a follow-up there ends with its own reply, not one queued behind it ($order)",
-  ({ queuedFirst }) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread);
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* a.remote.start();
-        yield* linkTo(a.links, b, "full-access");
-        yield* seedParent(a);
-        const delegated = yield* delegateToBox(a);
-        yield* Ref.set(thread.reply, "All green.");
-        yield* Ref.set(thread.status, "completed");
-        yield* Deferred.succeed(thread.finished, undefined);
-        yield* taskResult(a, delegated.taskId);
+const answeredOnBox = Effect.gen(function* () {
+  const thread = yield* makeBoxThread;
+  const b = yield* serveBox(thread);
+  const offers = yield* SubscriptionRef.make<
+    ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+  >([]);
+  const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+  const a = yield* makeLaptop(database, offers);
+  yield* a.remote.start();
+  yield* linkTo(a.links, b, "full-access");
+  yield* seedParent(a);
+  const delegated = yield* delegateToBox(a);
+  yield* Ref.set(thread.reply, "All green.");
+  yield* Ref.set(thread.status, "completed");
+  yield* Deferred.succeed(thread.finished, undefined);
+  yield* taskResult(a, delegated.taskId);
+  return { thread, a, delegated };
+});
 
-        const sendFollowUp = a.call("t3_thread_send", {
+it.effect("repeated follow-ups to one thread there share one task", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a, delegated } = yield* answeredOnBox;
+      const taskIds: Array<NodeId | undefined> = [];
+      for (let index = 0; index < 3; index++) {
+        const sent = yield* a.call("t3_thread_send", {
           environmentId: box.environmentId,
           threadId: delegated.remoteChild.threadId,
-          message: "Now run the slow suite too.",
-          mode: "auto",
+          message: `Follow-up #${index + 1}`,
+          mode: index === 0 ? "auto" : "queue",
         });
-        const sendQueued = a.call("t3_thread_send", {
-          environmentId: box.environmentId,
-          threadId: delegated.remoteChild.threadId,
-          message: "Then the flaky suite.",
-          mode: "queue",
-        });
-        const [first, second] = queuedFirst
-          ? [sendQueued, sendFollowUp]
-          : [sendFollowUp, sendQueued];
-        const firstSent = yield* first;
-        yield* TestClock.adjust("1 second");
-        const secondSent = yield* second;
-        const [followUp, queued] = queuedFirst ? [secondSent, firstSent] : [firstSent, secondSent];
-        const followUpId = (followUp.structuredContent as { taskId: NodeId }).taskId;
-        expect((queued.structuredContent as { taskId?: NodeId }).taskId).toBeDefined();
+        expect(sent.isError, JSON.stringify(sent.content)).toBe(false);
+        taskIds.push((sent.structuredContent as { taskId?: NodeId }).taskId);
+      }
 
-        // The thread there settles on the queued run, after the follow-up's own run ended.
-        yield* Ref.set(thread.laterReply, "The slow suite passes too.");
-        yield* Ref.set(thread.queuedReply, "The flaky suite passes.");
-        yield* Deferred.succeed(thread.laterFinished, undefined);
-        expect(yield* taskResult(a, followUpId)).toMatchObject({
-          status: "completed",
-          result: "The slow suite passes too.",
-        });
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      const followUpId = taskIds[0]!;
+      expect(new Set(taskIds)).toEqual(new Set([followUpId]));
+
+      yield* Ref.set(thread.laterReply, "The slow suite passes too.");
+      yield* Ref.set(thread.queuedReply, "The flaky suite passes.");
+      yield* Deferred.succeed(thread.laterFinished, undefined);
+      expect(yield* taskResult(a, followUpId)).toMatchObject({
+        status: "completed",
+        result: "The flaky suite passes.",
+      });
+
+      const nextSent = yield* a.call("t3_thread_send", {
+        environmentId: box.environmentId,
+        threadId: delegated.remoteChild.threadId,
+        message: "One more check after completion.",
+        mode: "auto",
+      });
+      expect(nextSent.isError, JSON.stringify(nextSent.content)).toBe(false);
+      const nextTaskId = (nextSent.structuredContent as { taskId?: NodeId }).taskId;
+      expect(nextTaskId).not.toBe(followUpId);
+
+      const nextQueued = yield* a.call("t3_thread_send", {
+        environmentId: box.environmentId,
+        threadId: delegated.remoteChild.threadId,
+        message: "Queued behind the fresh check.",
+        mode: "queue",
+      });
+      expect((nextQueued.structuredContent as { taskId?: NodeId }).taskId).toBe(nextTaskId);
+
+      const now = yield* DateTime.now;
+      const projection = yield* a.orchestrator.getThreadProjection(parentThreadId);
+      const run = projection.runs.find((candidate) => candidate.id === parentRunId)!;
+      yield* a.sink.write({
+        commandId: CommandId.make("command:seed:dedup-parent-ended"),
+        events: [
+          {
+            id: EventId.make("event:seed-dedup-run-ended"),
+            type: "run.updated",
+            threadId: parentThreadId,
+            runId: parentRunId,
+            nodeId: parentRootNode,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...run, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      const shell = yield* a.threads.getThreadShell(parentThreadId);
+      expect(shell?.pendingBackgroundTasks).toHaveLength(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect.each([
-  {
-    restarted: "follow-up",
-    of: boxLaterRunId,
-    laterReply: "Running the slow suite…",
-    restartReply: "The slow suite passes too.",
-    queuedReply: "The flaky suite passes.",
-  },
-  {
-    restarted: "queued",
-    of: boxQueuedRunId,
-    laterReply: "The slow suite passes too.",
-    restartReply: "The flaky suite passes.",
-    queuedReply: "Running the flaky suite…",
-  },
-])(
-  "a follow-up there ends with its own reply when the $restarted run is restarted",
-  ({ of, laterReply, restartReply, queuedReply }) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread);
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* a.remote.start();
-        yield* linkTo(a.links, b, "full-access");
-        yield* seedParent(a);
-        const delegated = yield* delegateToBox(a);
-        yield* Ref.set(thread.reply, "All green.");
-        yield* Ref.set(thread.status, "completed");
-        yield* Deferred.succeed(thread.finished, undefined);
-        yield* taskResult(a, delegated.taskId);
+it.effect("a deduplicated follow-up settles with the restarted run's continuation reply", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a, delegated } = yield* answeredOnBox;
+      const followUp = yield* a.call("t3_thread_send", {
+        environmentId: box.environmentId,
+        threadId: delegated.remoteChild.threadId,
+        message: "Now run the slow suite too.",
+        mode: "auto",
+      });
+      const queued = yield* a.call("t3_thread_send", {
+        environmentId: box.environmentId,
+        threadId: delegated.remoteChild.threadId,
+        message: "Then the flaky suite.",
+        mode: "queue",
+      });
+      const followUpId = (followUp.structuredContent as { taskId: NodeId }).taskId;
+      expect((queued.structuredContent as { taskId?: NodeId }).taskId).toBe(followUpId);
 
-        const followUp = yield* a.call("t3_thread_send", {
-          environmentId: box.environmentId,
-          threadId: delegated.remoteChild.threadId,
-          message: "Now run the slow suite too.",
-          mode: "auto",
-        });
-        yield* a.call("t3_thread_send", {
-          environmentId: box.environmentId,
-          threadId: delegated.remoteChild.threadId,
-          message: "Then the flaky suite.",
-          mode: "queue",
-        });
-        const followUpId = (followUp.structuredContent as { taskId: NodeId }).taskId;
-
-        // The thread there settles on the queued run, after one of the two was restarted.
-        yield* Ref.set(thread.laterReply, laterReply);
-        yield* Ref.set(thread.queuedReply, queuedReply);
-        yield* Ref.set(thread.restart, { of, reply: restartReply });
-        yield* Deferred.succeed(thread.laterFinished, undefined);
-        expect(yield* taskResult(a, followUpId)).toMatchObject({
-          status: "completed",
-          result: "The slow suite passes too.",
-        });
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      yield* Ref.set(thread.laterReply, "Running the slow suite…");
+      yield* Ref.set(thread.queuedReply, "Running the flaky suite…");
+      yield* Ref.set(thread.restart, { of: boxQueuedRunId, reply: "The flaky suite passes." });
+      yield* Deferred.succeed(thread.laterFinished, undefined);
+      expect(yield* taskResult(a, followUpId)).toMatchObject({
+        status: "completed",
+        result: "The flaky suite passes.",
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("a follow-up sent after the parent's own run ended is still a task", () =>

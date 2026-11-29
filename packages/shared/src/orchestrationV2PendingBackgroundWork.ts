@@ -157,6 +157,13 @@ type PendingBackgroundWorkTurnItem = {
   readonly monitor?: boolean | undefined;
   readonly prompt?: string | undefined;
   readonly childThreadId?: ThreadId | null;
+  readonly remoteChild?:
+    | {
+        readonly environmentId: string;
+        readonly threadId: string;
+      }
+    | null
+    | undefined;
 };
 
 function isLatestRunSettledForBackgroundWait(
@@ -296,10 +303,18 @@ export function derivePendingBackgroundWork(input: {
     }
   }
 
+  const seenRemoteTargets = new Set<string>();
   for (const item of pendingBackgroundTurnItems(input)) {
     const taskId = nativeTaskIdFromTurnItem(item);
     if (byTaskId.has(taskId)) {
       continue;
+    }
+    if (item.type === "subagent" && item.remoteChild != null) {
+      const remoteKey = `${item.remoteChild.environmentId}\0${item.remoteChild.threadId}`;
+      if (seenRemoteTargets.has(remoteKey)) {
+        continue;
+      }
+      seenRemoteTargets.add(remoteKey);
     }
 
     byTaskId.set(taskId, pendingTaskFromTurnItem(taskId, item));
