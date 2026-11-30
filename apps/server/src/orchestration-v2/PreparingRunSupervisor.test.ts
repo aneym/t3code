@@ -6,6 +6,7 @@ import {
   ThreadId,
   type OrchestrationV2RunStatus,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -14,6 +15,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as DelegatedChildStartGate from "./DelegatedChildStartGate.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as PreparingRunSupervisor from "./PreparingRunSupervisor.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { launchInput, makeHarness } from "./testkit/ThreadLaunchHarness.ts";
@@ -238,4 +240,86 @@ it.effect("fails a held child that finds no room within the hold bound", () =>
       Effect.scoped,
     );
   }),
+);
+
+const hostWithCpus = (cpuCount: number) =>
+  Layer.succeed(HostResources.HostResources, {
+    read: Clock.currentTimeMillis.pipe(
+      Effect.map((sampledAt) => ({
+        sampledAt,
+        cpuUtilization: 0.1,
+        cpuCount,
+        availableMemoryBytes: 12 * 1024 ** 3,
+        totalMemoryBytes: 16 * 1024 ** 3,
+        loadAverage1m: 0.5,
+        freeDiskBytes: 50 * 1024 ** 3,
+        totalDiskBytes: 100 * 1024 ** 3,
+        cpuPressure: 0,
+        memoryPressure: 0,
+      })),
+    ),
+  });
+
+it.effect(
+  "defaults small hosts (<= 4 CPUs) to cpuCount - 1 room cap while leaving larger hosts uncapped",
+  () =>
+    Effect.gen(function* () {
+      const forgeHarness = makeHarness({
+        serverSettings: {
+          childStart: { "*": { perGroup: null } },
+          agentPlacementByRoom: true,
+        },
+      });
+      yield* Effect.gen(function* () {
+        const { gate, held } = yield* launchRemoteChildren(["f-1", "f-2", "f-3", "f-4"]);
+        assert.equal(held.length, 1);
+        assert.deepEqual(yield* gate.room, { cap: 3, active: 3, held: 1, free: 0 });
+      }).pipe(
+        Effect.provide(
+          Layer.provideMerge(
+            DelegatedChildStartGate.layer,
+            Layer.merge(forgeHarness.layer, hostWithCpus(4)),
+          ),
+        ),
+        Effect.scoped,
+      );
+
+      const heronHarness = makeHarness({
+        serverSettings: {
+          childStart: { "*": { perGroup: null } },
+          agentPlacementByRoom: true,
+        },
+      });
+      yield* Effect.gen(function* () {
+        const gate = yield* DelegatedChildStartGate.DelegatedChildStartGate;
+        assert.deepEqual(yield* gate.room, { cap: null, active: 0, held: 0, free: null });
+      }).pipe(
+        Effect.provide(
+          Layer.provideMerge(
+            DelegatedChildStartGate.layer,
+            Layer.merge(heronHarness.layer, hostWithCpus(16)),
+          ),
+        ),
+        Effect.scoped,
+      );
+
+      const explicitHarness = makeHarness({
+        serverSettings: {
+          childStart: { "*": { perGroup: 2 } },
+          agentPlacementByRoom: true,
+        },
+      });
+      yield* Effect.gen(function* () {
+        const gate = yield* DelegatedChildStartGate.DelegatedChildStartGate;
+        assert.deepEqual(yield* gate.room, { cap: 2, active: 0, held: 0, free: 2 });
+      }).pipe(
+        Effect.provide(
+          Layer.provideMerge(
+            DelegatedChildStartGate.layer,
+            Layer.merge(explicitHarness.layer, hostWithCpus(4)),
+          ),
+        ),
+        Effect.scoped,
+      );
+    }),
 );

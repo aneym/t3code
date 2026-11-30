@@ -224,4 +224,49 @@ describe("HostResources.layer", () => {
       ),
     ),
   );
+
+  it.effect(
+    "reads PSI from the enclosing systemd slice instead of container-skewed /proc/pressure",
+    () =>
+      Effect.gen(function* () {
+        setup(0.28);
+        const snapshot = yield* read;
+
+        assert.strictEqual(snapshot.cpuPressure, 0.42);
+        assert.strictEqual(snapshot.memoryPressure, 0.15);
+      }).pipe(
+        Effect.provide(
+          linuxHost({
+            ...unlimitedCgroup,
+            "/sys/fs/cgroup/t3.slice/cpu.pressure": [
+              "some avg10=0.42 avg60=0.30 avg300=0.20 total=1000\n",
+            ],
+            "/sys/fs/cgroup/t3.slice/memory.pressure": [
+              "some avg10=0.15 avg60=0.10 avg300=0.05 total=500\n",
+            ],
+            "/proc/pressure/cpu": ["some avg10=72.13 avg60=60.00 avg300=45.00 total=999999\n"],
+            "/proc/pressure/memory": ["some avg10=12.50 avg60=10.00 avg300=8.00 total=999999\n"],
+          }),
+        ),
+      ),
+  );
+
+  it.effect("falls back to own cgroup and /proc/pressure when slice PSI is unavailable", () =>
+    Effect.gen(function* () {
+      setup(0.5);
+      const snapshot = yield* read;
+
+      assert.strictEqual(snapshot.cpuPressure, 18.5);
+      assert.strictEqual(snapshot.memoryPressure, 3.25);
+    }).pipe(
+      Effect.provide(
+        linuxHost({
+          ...unlimitedCgroup,
+          [`${cgroup}/cpu.pressure`]: ["some avg10=18.50 avg60=12.00 avg300=8.00 total=1000\n"],
+          "/proc/pressure/cpu": ["some avg10=72.13 avg60=60.00 avg300=45.00 total=999999\n"],
+          "/proc/pressure/memory": ["some avg10=3.25 avg60=2.00 avg300=1.00 total=500\n"],
+        }),
+      ),
+    ),
+  );
 });

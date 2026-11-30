@@ -33,6 +33,7 @@ import {
 import {
   allows,
   childStartLimits,
+  defaultSmallHostCap,
   EVERY_CHILD,
   groupFullText,
   type GroupLimit,
@@ -96,15 +97,25 @@ const make = Effect.gen(function* () {
 
   const readConfig = settings.getSettings.pipe(
     Effect.flatMap((current) =>
-      Effect.map(
-        Effect.promise(() => childStartLimits(current.childStart)),
-        (limits) => ({
-          limits,
-          byRoom: current.agentPlacementByRoom,
-          paused: current.agentPlacementPaused,
-          maxHoldMinutes: current.agentPlacementMaxHoldMinutes,
-          line: current.agentPlacementHealthLine,
-        }),
+      (current.agentPlacementByRoom && resources !== undefined
+        ? resources.read.pipe(
+            Effect.map((reading) => defaultSmallHostCap(reading.cpuCount)),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : Effect.undefined
+      ).pipe(
+        Effect.flatMap((smallHostCap) =>
+          Effect.map(
+            Effect.promise(() => childStartLimits(current.childStart, undefined, smallHostCap)),
+            (limits) => ({
+              limits,
+              byRoom: current.agentPlacementByRoom,
+              paused: current.agentPlacementPaused,
+              maxHoldMinutes: current.agentPlacementMaxHoldMinutes,
+              line: current.agentPlacementHealthLine,
+            }),
+          ),
+        ),
       ),
     ),
     Effect.orElseSucceed(() => ({

@@ -3,6 +3,7 @@ import { readAgentMainThreads } from "../agents/AgentHomeFiles.ts";
 
 export const EVERY_CHILD = "*";
 export const LIGHT_CLASS = "light";
+const SMALL_HOST_MAX_CPUS = 4;
 const LANE = "*lane";
 const LANE_PREFIX = `${LANE}:`;
 const MAIN_THREADS = "agent-main";
@@ -51,35 +52,49 @@ const positiveInt = (value: unknown, min: number) =>
 export const childStartLimits = async (
   raw: unknown,
   mainThreads: () => Promise<ReadonlySet<string>> = readAgentMainThreads,
+  defaultEveryCap?: number | undefined,
 ): Promise<Limits> => {
   const limits = new Map<string, GroupLimit>();
-  if (!isRecord(raw)) return limits;
-  let mains: ReadonlySet<string> | undefined;
-  const threadsOf = async (spec: unknown) =>
-    spec === MAIN_THREADS ? (mains ??= await mainThreads().catch(() => NONE)) : NONE;
-  for (const [group, entry] of Object.entries(raw)) {
-    if (!isRecord(entry)) continue;
-    const fastMinutes = positiveInt(entry.fastMinutes, 1);
-    const limit = {
-      perGroup: positiveInt(entry.perGroup, 0),
-      staggerMs: positiveInt(entry.staggerMs, 0),
-      except: new Set(
-        Array.isArray(entry.except)
-          ? entry.except.filter((name): name is string => typeof name === "string")
-          : [],
-      ),
-      exceptParents: await threadsOf(entry.exceptParents),
-      members:
-        isPoolName(group) && declaresMembership(entry)
-          ? {
-              parents: entry.parents === undefined ? undefined : await threadsOf(entry.parents),
-              class: typeof entry.class === "string" ? entry.class : undefined,
-            }
-          : undefined,
-      fastMs: fastMinutes === undefined ? undefined : fastMinutes * 60_000,
-      loadLine: entry.loadLine !== false,
-    };
-    if (limit.perGroup !== undefined || limit.staggerMs !== undefined) limits.set(group, limit);
+  if (isRecord(raw)) {
+    let mains: ReadonlySet<string> | undefined;
+    const threadsOf = async (spec: unknown) =>
+      spec === MAIN_THREADS ? (mains ??= await mainThreads().catch(() => NONE)) : NONE;
+    for (const [group, entry] of Object.entries(raw)) {
+      if (!isRecord(entry)) continue;
+      const fastMinutes = positiveInt(entry.fastMinutes, 1);
+      const limit = {
+        perGroup:
+          positiveInt(entry.perGroup, 0) ?? (group === EVERY_CHILD ? defaultEveryCap : undefined),
+        staggerMs: positiveInt(entry.staggerMs, 0),
+        except: new Set(
+          Array.isArray(entry.except)
+            ? entry.except.filter((name): name is string => typeof name === "string")
+            : [],
+        ),
+        exceptParents: await threadsOf(entry.exceptParents),
+        members:
+          isPoolName(group) && declaresMembership(entry)
+            ? {
+                parents: entry.parents === undefined ? undefined : await threadsOf(entry.parents),
+                class: typeof entry.class === "string" ? entry.class : undefined,
+              }
+            : undefined,
+        fastMs: fastMinutes === undefined ? undefined : fastMinutes * 60_000,
+        loadLine: entry.loadLine !== false,
+      };
+      if (limit.perGroup !== undefined || limit.staggerMs !== undefined) limits.set(group, limit);
+    }
+  }
+  if (defaultEveryCap !== undefined && !limits.has(EVERY_CHILD)) {
+    limits.set(EVERY_CHILD, {
+      perGroup: defaultEveryCap,
+      staggerMs: undefined,
+      except: NONE,
+      exceptParents: NONE,
+      members: undefined,
+      fastMs: undefined,
+      loadLine: true,
+    });
   }
   return limits;
 };
@@ -176,6 +191,11 @@ export const groupFullText = (limits: Limits, group: string, here: string) => {
     ? `This lane's 1 slot on ${here} is in use.`
     : `All ${slots} of this lane's slots on ${here} are in use.`;
 };
+
+export const defaultSmallHostCap = (cpuCount: number | null | undefined): number | undefined =>
+  cpuCount != null && Number.isFinite(cpuCount) && cpuCount > 0 && cpuCount <= SMALL_HOST_MAX_CPUS
+    ? Math.max(1, Math.floor(cpuCount) - 1)
+    : undefined;
 
 export const healthLineFor = (
   limits: Limits,

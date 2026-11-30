@@ -260,4 +260,79 @@ describe("scoreAgentPlacement", () => {
     assert.isAbove(idleForge.score, busyHeron.score);
     assert.isAbove(busyAx102.score, idleForge.score);
   });
+
+  it("ignores container-skewed CPU pressure when host utilization and load per core are low", () => {
+    const line: AgentPlacementHealthLine = {
+      maxLoadPerCore: 2.5,
+      minAvailableMemoryRatio: 0.05,
+      minFreeDiskBytes: 10 * GIB,
+      maxServerEventLoopUtilization: 0.8,
+      maxCpuPressure: 40,
+    };
+    const ax102 = scoreAgentPlacement({
+      environmentId: EnvironmentId.make("env:ax102"),
+      label: "ax102",
+      weight: 70,
+      now: NOW,
+      line,
+      resources: resources({
+        cpuCount: 32,
+        cpuUtilization: 0.28,
+        loadAverage1m: 32 * 0.28,
+        availableMemoryBytes: 91 * GIB,
+        totalMemoryBytes: 134 * GIB,
+        freeDiskBytes: 880 * GIB,
+        totalDiskBytes: 1_800 * GIB,
+        cpuPressure: 72.13,
+      }),
+      room: { cap: null, active: 2, held: 0, free: null },
+    });
+    assert.isUndefined(ax102.skipped);
+    assert.isAbove(ax102.score, 300);
+
+    const burstBusy = scoreAgentPlacement({
+      environmentId: EnvironmentId.make("env:ax102"),
+      label: "ax102",
+      weight: 70,
+      now: NOW,
+      line,
+      resources: resources({
+        cpuCount: 32,
+        cpuUtilization: 0.88,
+        loadAverage1m: 32 * 0.3,
+        cpuPressure: 55,
+      }),
+    });
+    assert.include(burstBusy.skipped ?? "", "CPU pressure 55%");
+
+    const sustainedBusy = scoreAgentPlacement({
+      environmentId: EnvironmentId.make("env:forge"),
+      label: "forge",
+      weight: 25,
+      now: NOW,
+      line: { ...line, maxLoadPerCore: 1.5 },
+      resources: resources({
+        cpuCount: 4,
+        cpuUtilization: 0.05,
+        loadAverage1m: 3.4,
+        cpuPressure: 55,
+      }),
+    });
+    assert.include(sustainedBusy.skipped ?? "", "CPU pressure 55%");
+
+    const hostSaturatedOutsideSlice = scoreAgentPlacement({
+      environmentId: EnvironmentId.make("env:ax102"),
+      label: "ax102",
+      weight: 70,
+      now: NOW,
+      line,
+      resources: resources({
+        cpuCount: 32,
+        cpuUtilization: 0.95,
+        loadAverage1m: 32 * 3.0,
+        cpuPressure: 0.5,
+      }),
+    });
+    assert.include(hostSaturatedOutsideSlice.skipped ?? "", "Load per core 3.00");
+  });
 });

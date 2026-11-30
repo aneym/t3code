@@ -101,11 +101,31 @@ const UNKNOWN_RATIO = 0.1;
 const MIN_DISK_SATURATION_BYTES = 50 * GIB;
 const MAX_DISK_SATURATION_BYTES = 100 * GIB;
 const DISK_SATURATION_MULTIPLIER = 5;
+const CPU_PRESSURE_CONFIRM_UTILIZATION = 0.5;
+const CPU_PRESSURE_CONFIRM_LOAD_PER_CORE = 0.5;
+const HOST_SATURATION_UTILIZATION = 0.85;
 const percent = (ratio: number) => `${Math.round(ratio * 100)}%`;
 const pressure = (value: number) => `${Number(value.toFixed(2))}%`;
 
-function cpuPressureLine(resources: HostResourcesSnapshot, line: AgentPlacementHealthLine) {
-  return resources.cpuPressure == null ? undefined : (line.maxCpuPressure ?? undefined);
+function cpuPressureConfirmed(
+  resources: HostResourcesSnapshot,
+  loadPerCore: number | null,
+): boolean {
+  if (resources.cpuUtilization === null || loadPerCore === null) return true;
+  return (
+    resources.cpuUtilization >= CPU_PRESSURE_CONFIRM_UTILIZATION ||
+    loadPerCore >= CPU_PRESSURE_CONFIRM_LOAD_PER_CORE
+  );
+}
+
+function cpuPressureLine(
+  resources: HostResourcesSnapshot,
+  line: AgentPlacementHealthLine,
+  loadPerCore: number | null,
+) {
+  return resources.cpuPressure == null || !cpuPressureConfirmed(resources, loadPerCore)
+    ? undefined
+    : (line.maxCpuPressure ?? undefined);
 }
 
 export function agentPlacementRoomFull(label: string, room: AgentPlacementRoom) {
@@ -129,10 +149,16 @@ export function agentPlacementHealthBreach(
   const freeDiskBytes = resources.freeDiskBytes ?? null;
   const cpuPressure = resources.cpuPressure ?? null;
   const memoryPressure = resources.memoryPressure ?? null;
-  const cpuLine = cpuPressureLine(resources, line);
+  const cpuLine = cpuPressureLine(resources, line, loadPerCore);
   if (cpuLine !== undefined && cpuPressure !== null && cpuPressure > cpuLine)
     return `CPU pressure ${pressure(cpuPressure)} is over the health line ${pressure(cpuLine)}.`;
-  if (cpuLine === undefined && loadPerCore !== null && loadPerCore > line.maxLoadPerCore)
+  if (
+    loadPerCore !== null &&
+    loadPerCore > line.maxLoadPerCore &&
+    (cpuLine === undefined ||
+      resources.cpuUtilization === null ||
+      resources.cpuUtilization >= HOST_SATURATION_UTILIZATION)
+  )
     return `Load per core ${loadPerCore.toFixed(2)} is over the health line ${line.maxLoadPerCore}.`;
   if (availableMemoryRatio !== null && availableMemoryRatio < line.minAvailableMemoryRatio)
     return `Available memory ${percent(availableMemoryRatio)} is under the health line ${percent(line.minAvailableMemoryRatio)}.`;
@@ -220,7 +246,7 @@ export function scoreAgentPlacement(input: {
     freeDiskBytes !== null && totalDiskBytes > 0
       ? Math.min(1, freeDiskBytes / diskDenominator)
       : null;
-  const cpuLine = cpuPressureLine(resources, line);
+  const cpuLine = cpuPressureLine(resources, line, loadPerCore);
   const unknown = [
     ...(cpuLine === undefined && loadPerCore === null ? ["load average"] : []),
     ...(diskRatio === null ? ["free disk"] : []),

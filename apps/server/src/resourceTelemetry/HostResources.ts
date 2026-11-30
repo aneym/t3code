@@ -75,6 +75,14 @@ function pressureSome(text: string): number | null {
   return value === undefined ? null : Math.min(100, Number(value));
 }
 
+function pressureCgroup(cgroupPath: string | undefined): string | null {
+  if (cgroupPath === undefined) return null;
+  const normalized = cgroupPath.replace(/\/+$/, "");
+  if (normalized === "") return null;
+  const parent = normalized.slice(0, normalized.lastIndexOf("/"));
+  return `/sys/fs/cgroup${parent.endsWith(".slice") ? parent : normalized}`;
+}
+
 function cgroupNumber(text: string, pattern: RegExp): number | null {
   const value = pattern.exec(text)?.[1];
   return value === undefined ? null : Number(value);
@@ -193,10 +201,25 @@ const make = Effect.fn("makeHostResources")(function* () {
       Effect.orElseSucceed(() => undefined),
     );
     const loadAverage1m = platform === "win32" ? undefined : NodeOS.loadavg()[0];
-    const cpuPressure =
-      platform === "linux" ? pressureSome(yield* readFile("/proc/pressure/cpu")) : null;
-    const memoryPressure =
-      platform === "linux" ? pressureSome(yield* readFile("/proc/pressure/memory")) : null;
+    const pressureScope = pressureCgroup(cgroupPath);
+    const readPressure = (kind: "cpu" | "memory") =>
+      platform !== "linux"
+        ? Effect.succeed(null)
+        : Effect.gen(function* () {
+            for (const path of [
+              ...(pressureScope === null ? [] : [`${pressureScope}/${kind}.pressure`]),
+              ...(cgroup === null || cgroup === pressureScope
+                ? []
+                : [`${cgroup}/${kind}.pressure`]),
+              `/proc/pressure/${kind}`,
+            ]) {
+              const value = pressureSome(yield* readFile(path));
+              if (value !== null) return value;
+            }
+            return null;
+          });
+    const cpuPressure = yield* readPressure("cpu");
+    const memoryPressure = yield* readPressure("memory");
     const eventLoop = NodePerfHooks.performance.eventLoopUtilization();
     const serverEventLoopUtilization = NodePerfHooks.performance.eventLoopUtilization(
       eventLoop,
