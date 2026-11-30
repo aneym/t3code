@@ -9,7 +9,7 @@ import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
-import { readCaller } from "../../threadAccess.ts";
+import { readCaller, shellOwnerProviderInstanceId } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
@@ -70,7 +70,7 @@ const handlers = {
       const caller = yield* McpInvocationContext.requireThreadScope(scope, "t3_background_wait");
       if (
         shell?.archivedAt !== null ||
-        shell.providerInstanceId !== caller.thread.providerInstanceId
+        shellOwnerProviderInstanceId(shell) !== caller.thread.providerInstanceId
       ) {
         return yield* new OrchestratorMcpFailure({
           code: "parent_not_active",

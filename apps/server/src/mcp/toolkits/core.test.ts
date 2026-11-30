@@ -8,6 +8,7 @@ import {
   ChatImageAttachment,
   CommandId,
   EnvironmentId,
+  MessageId,
   NodeId,
   OrchestratorMcpThreadReadResult,
   ProjectId,
@@ -1258,6 +1259,268 @@ it.effect(
           Layer.provide(ServerSettings.layerTest()),
           Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
           Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
+          Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+          Layer.provide(
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (projectId) =>
+                Effect.succeedSome({
+                  id: projectId,
+                  title: "MCP test",
+                  workspaceRoot: "/repo",
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: "2026-10-18T00:00:00.000Z",
+                  updatedAt: "2026-10-18T00:00:00.000Z",
+                  deletedAt: null,
+                }),
+            }),
+          ),
+          Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
+          Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+          Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+          Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+          Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "quota-recovery fallback run owns delegate_task and t3_background_wait while stale stored provider is rejected",
+  () => {
+    const parentId = ThreadId.make("thread:quota-fallback-parent");
+    const runId = RunId.make("run:quota-fallback-opus");
+    const rootNodeId = NodeId.make("node:quota-fallback-root");
+    const taskId = NodeId.make("task:quota-fallback-child");
+    const childThreadId = ThreadId.make("thread:quota-fallback-child");
+    const geminiInstanceId = ProviderInstanceId.make("gemini");
+    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+    const parentShell: OrchestrationV2ThreadShell = {
+      ...McpToolAccessTestkit.liveThreadShell(parentId, { activeRunId: runId }),
+      providerInstanceId: geminiInstanceId,
+      modelSelection: { instanceId: geminiInstanceId, model: "gemini-4-neon" },
+      latestRunId: runId,
+      activeRunProviderInstanceId: claudeInstanceId,
+    };
+    const childShell: OrchestrationV2ThreadShell = {
+      ...McpToolAccessTestkit.liveThreadShell(childThreadId),
+      providerInstanceId: claudeInstanceId,
+      modelSelection: { instanceId: claudeInstanceId, model: "claude-opus-5-5" },
+      lineage: {
+        rootThreadId: parentId,
+        parentThreadId: parentId,
+        relationshipToParent: "subagent",
+      },
+    };
+    const subagent = {
+      id: taskId,
+      threadId: parentId,
+      runId,
+      parentNodeId: rootNodeId,
+      origin: "app_owned" as const,
+      createdBy: "agent" as const,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: claudeInstanceId,
+      providerThreadId: null,
+      nativeTaskRef: null,
+      childThreadId,
+      model: "claude-opus-5-5",
+      title: "Inspect model picker",
+      prompt: "Inspect model picker",
+      status: "running" as const,
+      result: null,
+      startedAt: parentShell.createdAt,
+      createdAt: parentShell.createdAt,
+      updatedAt: parentShell.createdAt,
+      completedAt: null,
+    };
+    const childProjection = McpToolAccessTestkit.idleThreadProjection(childShell);
+    const parentProjection = {
+      ...McpToolAccessTestkit.idleThreadProjection(parentShell),
+      runs: [
+        {
+          id: runId,
+          threadId: parentId,
+          ordinal: 2,
+          providerInstanceId: claudeInstanceId,
+          modelSelection: { instanceId: claudeInstanceId, model: "claude-opus-5-5" },
+          providerThreadId: null,
+          userMessageId: MessageId.make("quota-fallback:run:original:ordinal:1"),
+          rootNodeId,
+          activeAttemptId: null,
+          status: "running" as const,
+          requestedAt: parentShell.createdAt,
+          startedAt: parentShell.createdAt,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      ],
+      subagents: [subagent],
+    };
+    const fallbackScope: McpInvocationContext.McpInvocationScope = {
+      ...scope,
+      requestNamespace: "quota-fallback-claude",
+      thread: {
+        threadId: parentId,
+        providerSessionId: "quota-fallback-claude",
+        providerInstanceId: claudeInstanceId,
+      },
+    };
+    const staleStoredScope: McpInvocationContext.McpInvocationScope = {
+      ...scope,
+      requestNamespace: "quota-fallback-gemini",
+      thread: {
+        threadId: parentId,
+        providerSessionId: "quota-fallback-gemini",
+        providerInstanceId: geminiInstanceId,
+      },
+    };
+    const dispatchedTypes: Array<string> = [];
+    const awaitedTasks: Array<{
+      readonly threadId: ThreadId;
+      readonly taskIds: ReadonlyArray<string>;
+    }> = [];
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const call = (
+        name: string,
+        args: Record<string, unknown>,
+        invocation: McpInvocationContext.McpInvocationScope,
+      ) =>
+        server
+          .callTool({ name, arguments: args })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      const staleDelegate = yield* call(
+        "delegate_task",
+        {
+          task: "Inspect model picker",
+          mode: "async",
+          target: { providerInstanceId: claudeInstanceId, model: "claude-opus-5-5" },
+        },
+        staleStoredScope,
+      );
+      expect(declaredFailure(staleDelegate)).toMatchObject({ code: "parent_not_active" });
+
+      const fallbackDelegate = yield* call(
+        "delegate_task",
+        {
+          task: "Inspect model picker",
+          mode: "async",
+          target: { providerInstanceId: claudeInstanceId, model: "claude-opus-5-5" },
+        },
+        fallbackScope,
+      );
+      expect(declaredFailure(fallbackDelegate)).toBeUndefined();
+      expect(fallbackDelegate.isError).toBe(false);
+      expect(fallbackDelegate.structuredContent).toMatchObject({
+        taskId,
+        childThreadId,
+        status: "running",
+      });
+      expect(dispatchedTypes).toContain("delegated_task.request");
+
+      const staleWait = yield* call(
+        "t3_background_wait",
+        { taskIds: ["bg-1"], waiting: true },
+        staleStoredScope,
+      );
+      expect(declaredFailure(staleWait)).toMatchObject({ code: "parent_not_active" });
+
+      const fallbackWait = yield* call(
+        "t3_background_wait",
+        { taskIds: ["bg-1"], waiting: true },
+        fallbackScope,
+      );
+      expect(fallbackWait.isError).toBe(false);
+      expect(awaitedTasks).toEqual([{ threadId: parentId, taskIds: ["bg-1"] }]);
+    }).pipe(
+      Effect.provide(
+        layerOrchestratorToolkit.pipe(
+          Layer.provideMerge(McpTransport.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(
+                  id === parentId ? parentShell : id === childThreadId ? childShell : null,
+                ),
+              getThreadRecords: (id) =>
+                Effect.succeed(
+                  (id === childThreadId ? childProjection : parentProjection) as never,
+                ),
+              getProjectThreadRecords: (input) =>
+                Effect.succeed(
+                  (input.threadId === childThreadId ? childProjection : parentProjection) as never,
+                ),
+              getThreadProjection: (id) =>
+                Effect.succeed(id === childThreadId ? childProjection : parentProjection),
+              listProjectThreads: () => Effect.succeed([parentShell, childShell]),
+              hasReceipt: () => Effect.succeed(false),
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatchedTypes.push(command.type);
+                  return {
+                    sequence: dispatchedTypes.length,
+                    storedEvents: [
+                      {
+                        sequence: dispatchedTypes.length,
+                        event: {
+                          type: "subagent.updated",
+                          threadId: parentId,
+                          payload: subagent,
+                        },
+                      },
+                    ],
+                  } as never;
+                }),
+              awaitBackgroundTasks: (input) =>
+                Effect.sync(() => {
+                  awaitedTasks.push({ threadId: input.threadId, taskIds: input.taskIds });
+                  return { matched: [...input.taskIds], unmatched: [] };
+                }),
+            }),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([
+                {
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  instanceId: claudeInstanceId,
+                  label: "Claude",
+                  enabled: true,
+                  status: "ready",
+                  installed: true,
+                  version: null,
+                  auth: { status: "authenticated" },
+                  checkedAt: "2026-11-30T12:00:00.000Z",
+                  models: [
+                    {
+                      slug: "claude-opus-5-5",
+                      name: "Claude Opus 5.5",
+                      isCustom: false,
+                      capabilities: null,
+                    },
+                  ],
+                  slashCommands: [],
+                  skills: [],
+                },
+              ]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+              list: () => Effect.succeed([claudeInstanceId]),
+            }),
+          ),
           Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
           Layer.provide(
             Layer.mock(ProjectService.ProjectService)({

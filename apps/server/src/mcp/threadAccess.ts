@@ -136,17 +136,31 @@ export const assertTargetWithinLimits = (
     Effect.asVoid,
   );
 
+export const shellOwnerProviderInstanceId = (
+  shell: Pick<
+    OrchestrationV2ThreadShell,
+    "activeRunId" | "activeRunProviderInstanceId" | "providerInstanceId"
+  >,
+) =>
+  shell.activeRunId !== null
+    ? (shell.activeRunProviderInstanceId ?? shell.providerInstanceId)
+    : shell.providerInstanceId;
+
 /** Background subagents retain credentials until provider exit; archived threads and other instances cannot act. */
 export const isLiveCallerShell = (
   shell: Pick<
     OrchestrationV2ThreadShell,
-    "archivedAt" | "activeRunId" | "providerInstanceId" | "pendingBackgroundTasks"
+    | "archivedAt"
+    | "activeRunId"
+    | "activeRunProviderInstanceId"
+    | "providerInstanceId"
+    | "pendingBackgroundTasks"
   > | null,
   providerInstanceId: ProviderInstanceId | undefined,
 ) =>
   shell !== null &&
   shell.archivedAt === null &&
-  shell.providerInstanceId === providerInstanceId &&
+  shellOwnerProviderInstanceId(shell) === providerInstanceId &&
   (shell.activeRunId !== null ||
     (shell.pendingBackgroundTasks?.some(
       (task) => task.kind === "subagent" && task.providerInstanceId === providerInstanceId,

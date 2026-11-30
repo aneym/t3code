@@ -32,6 +32,7 @@ const backgroundThreadId = ThreadId.make("thread:background");
 const oldProviderThreadId = ThreadId.make("thread:old-provider-background");
 const archivedThreadId = ThreadId.make("thread:archived-background");
 const unknownOwnerThreadId = ThreadId.make("thread:unknown-background-owner");
+const quotaFallbackThreadId = ThreadId.make("thread:quota-fallback");
 
 const backgroundShell = (threadId: ThreadId, providerInstanceId: ProviderInstanceId) => ({
   ...liveThreadShell(threadId, { activeRunId: null }),
@@ -62,6 +63,13 @@ const shells = new Map([
     {
       ...liveThreadShell(unknownOwnerThreadId, { activeRunId: null }),
       pendingBackgroundTasks: [{ taskId: "task:unknown", kind: "subagent" as const }],
+    },
+  ],
+  [
+    quotaFallbackThreadId,
+    {
+      ...liveThreadShell(quotaFallbackThreadId),
+      activeRunProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
     },
   ],
 ]);
@@ -230,6 +238,14 @@ const mismatchedProvider = {
   ...background,
   thread: { ...background.thread!, providerInstanceId: ProviderInstanceId.make("claude") },
 };
+const quotaFallbackOwner = {
+  ...threadCaller(quotaFallbackThreadId),
+  thread: {
+    ...threadCaller(quotaFallbackThreadId).thread!,
+    providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+  },
+};
+const quotaFallbackStaleStoredProvider = threadCaller(quotaFallbackThreadId);
 const supervisedClient = clientCaller("approval-required");
 const fullAccessClient = clientCaller("full-access");
 const readOnlyClient = clientCaller("read-only");
@@ -263,12 +279,16 @@ it.effect.each([
   ["acts_as_caller", mismatchedProvider, {}, "parent_not_active"],
   ["acts_as_caller", archivedBackground, {}, "parent_not_active"],
   ["acts_as_caller", unknownOwnerBackground, {}, "parent_not_active"],
+  ["acts_as_caller", quotaFallbackOwner, {}, "ran"],
+  ["acts_as_caller", quotaFallbackStaleStoredProvider, {}, "parent_not_active"],
   ["acts_as_caller", fullAccessClient, {}, "thread_credential_required"],
 
   ["writes", supervised, {}, "ran"],
   ["writes", ended, {}, "parent_not_active"],
   ["writes", background, {}, "ran"],
   ["writes", oldProviderBackground, {}, "parent_not_active"],
+  ["writes", quotaFallbackOwner, {}, "ran"],
+  ["writes", quotaFallbackStaleStoredProvider, {}, "parent_not_active"],
   ["writes", supervisedClient, {}, "ran"],
   ["writes", previewOnly, {}, "capability_denied"],
   ["writes_environment", previewOnly, {}, "capability_denied"],

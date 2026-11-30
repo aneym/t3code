@@ -11207,4 +11207,109 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
     }),
   );
+
+  it.effect(
+    "exposes activeRunProviderInstanceId on thread shells during a quota-fallback run",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make("thread:quota-fallback-shell");
+        const runId = RunId.make("run:quota-fallback-shell");
+        const geminiInstanceId = ProviderInstanceId.make("gemini");
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const startedAt = DateTime.makeUnsafe("2026-11-30T12:00:00.000Z");
+        const completedAt = DateTime.makeUnsafe("2026-11-30T12:05:00.000Z");
+
+        yield* store.apply({
+          id: EventId.make("event:quota-fallback-shell:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: startedAt,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project:quota-fallback-shell"),
+            title: "Quota fallback shell",
+            providerInstanceId: geminiInstanceId,
+            modelSelection: { instanceId: geminiInstanceId, model: "gemini-4-neon" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: startedAt,
+            updatedAt: startedAt,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:quota-fallback-shell:run-created"),
+          type: "run.created",
+          threadId,
+          runId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: claudeInstanceId,
+          occurredAt: startedAt,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId: claudeInstanceId,
+            modelSelection: { instanceId: claudeInstanceId, model: "claude-opus-5-5" },
+            providerThreadId: null,
+            userMessageId: MessageId.make("quota-fallback:run:original:ordinal:1"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: startedAt,
+            startedAt,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        const sqlShell = yield* store.getThreadShell(threadId);
+        const projectedShell = ProjectionStore.threadShellFromProjection(
+          yield* store.getThreadProjection(threadId),
+        );
+        assert.equal(sqlShell?.providerInstanceId, geminiInstanceId);
+        assert.equal(sqlShell?.activeRunId, runId);
+        assert.equal(sqlShell?.activeRunProviderInstanceId, claudeInstanceId);
+        assert.equal(projectedShell.providerInstanceId, geminiInstanceId);
+        assert.equal(projectedShell.activeRunId, runId);
+        assert.equal(projectedShell.activeRunProviderInstanceId, claudeInstanceId);
+
+        yield* store.apply({
+          id: EventId.make("event:quota-fallback-shell:run-completed"),
+          type: "run.updated",
+          threadId,
+          runId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: claudeInstanceId,
+          occurredAt: completedAt,
+          payload: {
+            ...(yield* store.getThreadProjection(threadId)).runs[0]!,
+            status: "completed",
+            completedAt,
+          },
+        });
+
+        const completedSqlShell = yield* store.getThreadShell(threadId);
+        const completedProjectedShell = ProjectionStore.threadShellFromProjection(
+          yield* store.getThreadProjection(threadId),
+        );
+        assert.equal(completedSqlShell?.activeRunId, null);
+        assert.equal(completedSqlShell?.activeRunProviderInstanceId, null);
+        assert.equal(completedProjectedShell.activeRunId, null);
+        assert.equal(completedProjectedShell.activeRunProviderInstanceId, null);
+      }),
+  );
 });

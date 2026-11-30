@@ -69,6 +69,7 @@ export const idleThreadProjection = (
   const {
     status: _status,
     activeRunId: _activeRunId,
+    activeRunProviderInstanceId: _activeRunProviderInstanceId,
     latestRunId: _latestRunId,
     pendingRuntimeRequest: _pendingRuntimeRequest,
     latestVisibleMessage: _latestVisibleMessage,
