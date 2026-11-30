@@ -15,4 +15,13 @@ export const layer = McpToolAccess.toLayer(ToolSearchToolkit, {
       return { tools: yield* exposure.search(thread.providerSessionId, query) };
     }),
   ),
+  find_tools: McpToolAccess.readsAsCaller(({ query, names }) =>
+    Effect.gen(function* () {
+      yield* McpInvocationContext.McpInvocationContext.pipe(
+        Effect.flatMap((scope) => McpInvocationContext.requireThreadScope(scope, "find_tools")),
+      );
+      const exposure = yield* McpToolExposure.McpToolExposure;
+      return yield* exposure.find({ query, names });
+    }),
+  ),
 });

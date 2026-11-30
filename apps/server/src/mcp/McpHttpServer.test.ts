@@ -1865,3 +1865,258 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect(
+  "lists fixed core tools plus find_tools and call_tool to a proxy client without growing tools/list",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scopeFor = (token: string): McpInvocationContext.McpThreadInvocationScope => ({
+          environmentId,
+          requestNamespace: token,
+          thread: {
+            threadId: ThreadId.make(`thread-${token}`),
+            providerSessionId: token,
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        });
+        const scopes = new Map([
+          ["proxyToken", scopeFor("proxyToken")],
+          ["deferredToken", scopeFor("deferredToken")],
+          ["otherToken", scopeFor("otherToken")],
+        ]);
+        const PreviewOpen = Tool.make("preview_open", {
+          description: "Opens a browser preview.",
+          parameters: Schema.Struct({ url: Schema.String }),
+          success: Schema.Struct({ opened: Schema.String }),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+        });
+        const simple = <const Name extends string>(name: Name, description: string) =>
+          Tool.make(name, {
+            description,
+            success: Schema.Struct({}),
+            failure: OrchestratorMcpFailure,
+            failureMode: "return",
+          });
+        const ProxyTestToolkit = Toolkit.make(
+          simple("delegate_task", "Delegates a task."),
+          simple("schedule_task", "Schedules a task."),
+          simple("t3_thread_launch", "Launches a thread."),
+          PreviewOpen,
+        );
+        const ok = McpToolAccess.reads(() => Effect.succeed({}));
+        const serverLayer = layerMcpTransport(
+          Layer.mergeAll(
+            toolkitRegistration(
+              ProxyTestToolkit,
+              McpToolAccess.toLayer(ProxyTestToolkit, {
+                delegate_task: ok,
+                schedule_task: ok,
+                t3_thread_launch: ok,
+                preview_open: McpToolAccess.reads(({ url }) => Effect.succeed({ opened: url })),
+              }),
+            ),
+            layerToolSearch,
+          ),
+        ).pipe(
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              resolve: (token) => Effect.succeed(scopes.get(token)),
+            }),
+          ),
+        );
+        yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.build,
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+        const session = (token: string, mode?: "deferred" | "proxy") =>
+          Effect.gen(function* () {
+            const headers = {
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${token}`,
+              ...(mode === undefined ? {} : { "t3-tool-exposure": mode }),
+            };
+            const initialize = yield* httpClient.post("/mcp", {
+              headers,
+              body: HttpBody.text(
+                `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
+                "application/json",
+              ),
+            });
+            const rpc = (method: string, params: object) =>
+              httpClient
+                .post("/mcp", {
+                  headers: {
+                    ...headers,
+                    "mcp-session-id": initialize.headers["mcp-session-id"]!,
+                    "mcp-protocol-version": "2025-06-18",
+                  },
+                  body: HttpBody.text(
+                    JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+                    "application/json",
+                  ),
+                })
+                .pipe(
+                  Effect.flatMap((response) => response.text),
+                  Effect.map((text): unknown =>
+                    text
+                      .split("\n")
+                      .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
+                      .map((line) => JSON.parse(line.replace(/^data: /u, "")) as { id?: number })
+                      .find((message) => message.id === 2),
+                  ),
+                );
+            return {
+              listed: rpc("tools/list", {}).pipe(
+                Effect.map((body) =>
+                  (body as { result: { tools: ReadonlyArray<{ name: string }> } }).result.tools
+                    .map((listed) => listed.name)
+                    .sort(),
+                ),
+              ),
+              call: (name: string, args: object) =>
+                rpc("tools/call", { name, arguments: args }).pipe(
+                  Effect.map(
+                    (body) =>
+                      (
+                        body as {
+                          result: {
+                            isError?: boolean;
+                            structuredContent?: unknown;
+                            content?: ReadonlyArray<{ type: string; text?: string }>;
+                          };
+                        }
+                      ).result,
+                  ),
+                ),
+            };
+          });
+
+        const proxy = yield* session("proxyToken", "proxy");
+        const deferred = yield* session("deferredToken", "deferred");
+        const other = yield* session("otherToken");
+
+        expect(yield* proxy.listed).toEqual([
+          "call_tool",
+          "delegate_task",
+          "find_tools",
+          "schedule_task",
+          "t3_thread_launch",
+        ]);
+        expect(yield* deferred.listed).toEqual(["delegate_task", "tool_search"]);
+        expect(yield* other.listed).toEqual([
+          "delegate_task",
+          "preview_open",
+          "schedule_task",
+          "t3_thread_launch",
+        ]);
+
+        // find_tools returns matching schemas without mutating tools/list.
+        const byQuery = (yield* proxy.call("find_tools", { query: "browser" }))
+          .structuredContent as {
+          tools: ReadonlyArray<{
+            name: string;
+            description: string;
+            inputSchema?: { properties?: { url?: unknown } };
+          }>;
+        };
+        expect(byQuery.tools).toHaveLength(1);
+        expect(byQuery.tools[0]?.name).toBe("preview_open");
+        expect(byQuery.tools[0]?.inputSchema?.properties?.url).toBeDefined();
+        expect(yield* proxy.listed).toEqual([
+          "call_tool",
+          "delegate_task",
+          "find_tools",
+          "schedule_task",
+          "t3_thread_launch",
+        ]);
+
+        // find_tools supports exact names with missing reporting and empty-query catalog listing.
+        const byNames = (yield* proxy.call("find_tools", { names: ["preview_open", "nope"] }))
+          .structuredContent as {
+          tools: ReadonlyArray<{ name: string; inputSchema?: unknown }>;
+          missing?: ReadonlyArray<string>;
+        };
+        expect(byNames.tools.map((entry) => entry.name)).toEqual(["preview_open"]);
+        expect(byNames.tools[0]?.inputSchema).toBeDefined();
+        expect(byNames.missing).toEqual(["nope"]);
+
+        const catalog = (yield* proxy.call("find_tools", {})).structuredContent as {
+          tools: ReadonlyArray<{ name: string; inputSchema?: unknown }>;
+        };
+        expect(catalog.tools.map((entry) => entry.name)).toEqual([
+          "delegate_task",
+          "preview_open",
+          "schedule_task",
+          "t3_thread_launch",
+        ]);
+        expect(catalog.tools.every((entry) => entry.inputSchema === undefined)).toBe(true);
+
+        // call_tool runs the discovered tool in the same turn and preserves structuredContent.
+        expect(
+          (yield* proxy.call("call_tool", {
+            tool: "preview_open",
+            arguments: { url: "https://example.com" },
+          })).structuredContent,
+        ).toEqual({ opened: "https://example.com" });
+
+        // call_tool also works on stateless 2026-07-28 requests (McpRequestContext without McpServerClient).
+        const statelessResponse = yield* httpClient.post("/mcp", {
+          headers: {
+            accept: "application/json, text/event-stream",
+            authorization: "Bearer proxyToken",
+            "t3-tool-exposure": "proxy",
+            "mcp-method": "tools/call",
+            "mcp-name": "call_tool",
+            "mcp-protocol-version": "2026-07-28",
+          },
+          body: HttpBody.text(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 7,
+              method: "tools/call",
+              params: {
+                name: "call_tool",
+                arguments: {
+                  tool: "preview_open",
+                  arguments: { url: "https://stateless.example.com" },
+                },
+                _meta: {
+                  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                  "io.modelcontextprotocol/clientCapabilities": {},
+                  "io.modelcontextprotocol/clientInfo": { name: "agy", version: "1.5.20" },
+                },
+              },
+            }),
+            "application/json",
+          ),
+        });
+        expect(statelessResponse.status).toBe(200);
+        const statelessPayload = (yield* statelessResponse.json) as {
+          result: { isError?: boolean; structuredContent?: unknown };
+        };
+        expect(statelessPayload.result.isError).not.toBe(true);
+        expect(statelessPayload.result.structuredContent).toEqual({
+          opened: "https://stateless.example.com",
+        });
+
+        // Meta tools and unknown tools are rejected cleanly by call_tool.
+        expect((yield* proxy.call("call_tool", { tool: "call_tool", arguments: {} })).isError).toBe(
+          true,
+        );
+        expect((yield* proxy.call("call_tool", { tool: "missing_tool" })).isError).toBe(true);
+
+        // Deferred clients cannot discover proxy meta tools via tool_search.
+        expect(
+          (yield* deferred.call("tool_search", { query: "find_tools call_tool" }))
+            .structuredContent,
+        ).toEqual({ tools: [] });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

@@ -2,10 +2,14 @@ import type { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contr
 import type * as Effect from "effect/Effect";
 
 /**
- * Sent by MCP clients that cannot defer tools themselves. The T3 MCP server then
- * lists only a core set plus `tool_search`, which lists the rest on demand.
+ * Sent by MCP clients that need T3 to limit `tools/list`:
+ * - `"deferred"`: lists a core set plus `tool_search`, expanding `tools/list` on demand.
+ * - `"proxy"`: lists a fixed core set plus `find_tools` and `call_tool`, for clients that
+ *   snapshot tool declarations only at turn start and enforce a hard tool-budget cap.
  */
 export const MCP_TOOL_EXPOSURE_HEADER = "t3-tool-exposure";
+
+export type McpToolExposureMode = "deferred" | "proxy";
 
 export interface McpProviderSessionConfig {
   readonly environmentId: EnvironmentId;

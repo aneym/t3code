@@ -179,6 +179,18 @@ it.effect("shows and runs the owner CLI tools for the owner CLI alone", () =>
             name: "tool_search",
             arguments: { query: "runs db snapshot" },
           }),
+          find: rpc("tools/call", {
+            name: "find_tools",
+            arguments: { query: "runs db snapshot" },
+          }),
+          findByName: rpc("tools/call", {
+            name: "find_tools",
+            arguments: { names: ["t3_runs_list"] },
+          }),
+          proxyCall: rpc("tools/call", {
+            name: "call_tool",
+            arguments: { tool: "t3_runs_list", arguments: { open: true } },
+          }),
         };
       });
 
@@ -220,6 +232,12 @@ it.effect("shows and runs the owner CLI tools for the owner CLI alone", () =>
       expect(issued).toEqual([]);
       const agent = yield* session("agentToken");
       expect((yield* agent.search).result?.structuredContent).toEqual({ tools: [] });
+      expect((yield* agent.find).result?.structuredContent).toEqual({ tools: [] });
+      expect((yield* agent.findByName).result?.structuredContent).toEqual({
+        tools: [],
+        missing: ["t3_runs_list"],
+      });
+      expect((yield* agent.proxyCall).result?.structuredContent).toBeUndefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

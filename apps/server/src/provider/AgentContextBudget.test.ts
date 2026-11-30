@@ -15,6 +15,8 @@ import { DeviceService } from "../device/DeviceService.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpToolExposure from "../mcp/McpToolExposure.ts";
+import { layerToolSearch } from "../mcp/mcpServer/toolSearch.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import { McpEventsService } from "../mcpEvents/McpEventsService.ts";
 import {
@@ -166,4 +168,38 @@ it.effect("agent context matches the committed budget", () =>
       "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",
     ).toEqual(budget);
   }).pipe(Effect.provide(layerAdvertisedTools)),
+);
+
+// Antigravity drops the largest MCP tools when total customization tokens exceed 20,000.
+// Keep the fixed proxy direct tool list compact enough to stay well below that ceiling.
+const ANTIGRAVITY_PROXY_DIRECT_BUDGET_BYTES = 28_000;
+
+it.effect("Antigravity proxy direct tools include core orchestration tools within budget", () =>
+  Effect.gen(function* () {
+    const mcp = yield* McpServer.McpServer;
+    const direct = mcp.tools
+      .filter(({ tool }) => McpToolExposure.PROXY_DIRECT_TOOLS.has(tool.name))
+      .map(({ tool }) => ({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+      }));
+    const names = new Set(direct.map((tool) => tool.name));
+    expect(names.has("delegate_task")).toBe(true);
+    expect(names.has("schedule_task")).toBe(true);
+    expect(names.has("t3_thread_launch")).toBe(true);
+    expect(names.has(McpToolExposure.FIND_TOOLS)).toBe(true);
+    expect(names.has(McpToolExposure.CALL_TOOL)).toBe(true);
+    expect(names.has(McpToolExposure.TOOL_SEARCH)).toBe(false);
+    expect(utf8Bytes(JSON.stringify(direct))).toBeLessThanOrEqual(
+      ANTIGRAVITY_PROXY_DIRECT_BUDGET_BYTES,
+    );
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(McpHttpServer.layerTools, layerToolSearch).pipe(
+        Layer.provideMerge(McpTransport.layerInProcessMcpServer),
+        Layer.provide(toolHandlerServices),
+      ),
+    ),
+  ),
 );

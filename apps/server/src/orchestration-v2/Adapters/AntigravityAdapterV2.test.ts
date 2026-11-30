@@ -67,6 +67,11 @@ function permissionRequest(
 }
 
 describe("AntigravityAdapterV2 flavor", () => {
+  it("uses proxy MCP tool exposure over HTTP so Antigravity stays within its customization budget", () => {
+    assert.isTrue(flavor.mcpOverHttp);
+    assert.equal(flavor.mcpToolExposure, "proxy");
+  });
+
   it("keeps a successful subagent launch running until the parent turn becomes idle", () => {
     const batch = flavor.extractSubagentUpdate?.({
       toolCallId: "trajectory:4",
