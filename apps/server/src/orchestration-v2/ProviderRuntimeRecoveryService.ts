@@ -30,7 +30,7 @@ import {
 } from "./RestartContinuationEffect.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
-import { recoveryQueueHold } from "./QueueHoldPolicy.ts";
+import { clearQueueHold, recoveryQueueHold } from "./QueueHoldPolicy.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -435,19 +435,29 @@ export const make = Effect.gen(function* () {
             projection.thread.id,
             new Set(heldRuns.map((run) => run.id)),
           )));
+      // A delegated completion whose start the shutdown drain held was an interrupted delivery,
+      // not a message anyone sent: on startup it and the restart holds behind it release in
+      // order, as when no start was cut. A person's unsent message still waits for them.
+      const deliveryIds = new Set(
+        queuedMessages.flatMap((message) =>
+          message.delegatedCompletion === undefined ? [] : [message.id],
+        ),
+      );
+      const holdForRestart =
+        trigger === "shutdown" ||
+        continuing ||
+        retryableRuns.some((run) => !deliveryIds.has(run.userMessageId));
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
           continue;
         }
-        const recovered =
-          retryableRuns.length === 0
-            ? recoveryQueueHold(run, trigger === "shutdown" || continuing)
-            : {
-                ...run,
-                queueHeld: true,
-                ...(run.queueHeld === true ? {} : { queueHoldReason: "restart" as const }),
-              };
+        const recovered = retryableRunIds.has(run.id)
+          ? holdForRestart
+            ? { ...run, queueHeld: true, queueHoldReason: "restart" as const }
+            : clearQueueHold(run)
+          : (recoveryQueueHold(run, holdForRestart) ??
+            (retryableRuns.length === 0 ? undefined : run));
         if (recovered === undefined) continue;
         events.push({
           id: yield* allocateEventId(),

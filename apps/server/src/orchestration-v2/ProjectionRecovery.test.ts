@@ -214,6 +214,101 @@ it.effect.each(["startup", "shutdown"] as const)(
 );
 
 it.effect.each(["startup", "shutdown"] as const)(
+  "releases an unsent delegated completion and its restart backlog after %s, but not Stop or quota holds",
+  (trigger) =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      const now = yield* DateTime.now;
+      const threadId = yield* createThread(`unsent-completion:${trigger}`);
+      const parentRunId = yield* createRun(threadId, "completed");
+      const messageId = MessageId.make(`message:${threadId}`);
+      const completion = yield* createRun(threadId, "starting", {
+        ordinal: 2,
+        userMessageId: messageId,
+        startedAt: null,
+      });
+      const queued = yield* createRun(threadId, "queued", {
+        ordinal: 3,
+        queuePosition: 1,
+        queueHeld: true,
+        queueHoldReason: "restart",
+      });
+      const stopped = yield* createRun(threadId, "queued", {
+        ordinal: 4,
+        queuePosition: 2,
+        queueHeld: true,
+        queueHoldReason: "stop",
+        queueHeldAt: now,
+      });
+      const limited = yield* createRun(threadId, "queued", {
+        ordinal: 5,
+        queuePosition: 3,
+        queueHeld: true,
+        queueHoldReason: "blocked",
+        queueHoldFailureClass: "usage_limit",
+      });
+      yield* projections.apply({
+        id: EventId.make(`event:${messageId}`),
+        type: "message.updated",
+        threadId,
+        runId: completion,
+        occurredAt: now,
+        payload: {
+          id: messageId,
+          threadId,
+          runId: completion,
+          nodeId: null,
+          role: "user",
+          text: "Child completed",
+          attachments: [],
+          streaming: false,
+          createdAt: now,
+          updatedAt: now,
+          createdBy: "agent",
+          creationSource: "server",
+          delegatedCompletion: { parentRunId, generation: 1, taskIds: [] },
+        },
+      });
+      const readQueue = projections
+        .getThreadProjection(threadId)
+        .pipe(
+          Effect.map(({ runs }) =>
+            runs
+              .filter((run) => run.status === "queued")
+              .map((run): ReadonlyArray<unknown> => [
+                run.id,
+                run.queuePosition,
+                run.queueHeld === true,
+                run.queueHoldReason,
+              ]),
+          ),
+        );
+      const held: ReadonlyArray<ReadonlyArray<unknown>> = [
+        [stopped, 3, true, "stop"],
+        [limited, 4, true, "blocked"],
+      ];
+      const released: ReadonlyArray<ReadonlyArray<unknown>> = [
+        [completion, 1, false, undefined],
+        [queued, 2, false, undefined],
+        ...held,
+      ];
+      yield* recovery.reconcile(trigger);
+      if (trigger === "shutdown") {
+        assert.deepEqual(yield* readQueue, [
+          [completion, 1, true, "restart"],
+          [queued, 2, true, "restart"],
+          ...held,
+        ]);
+        yield* recovery.reconcile("startup");
+      }
+      assert.deepEqual(yield* readQueue, released);
+      yield* recovery.reconcile("startup");
+      assert.deepEqual(yield* readQueue, released);
+    }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
+it.effect.each(["startup", "shutdown"] as const)(
   "stops a detached session and its orphaned active provider thread on %s",
   (trigger) =>
     Effect.gen(function* () {
