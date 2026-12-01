@@ -5,6 +5,7 @@ import {
   MessageId,
   OrchestratorMcpFailure,
 } from "@t3tools/contracts";
+import { railsMessageContext } from "@t3tools/shared/composerContextReferences";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as AssetSigner from "../../../assets/AssetSigner.ts";
@@ -13,6 +14,7 @@ import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { stableCommandId } from "../../stableIds.ts";
 import { newCommandId, readThread, unavailable } from "../../threadAccess.ts";
 import { AttachmentToolkit } from "./tools.ts";
 
@@ -97,8 +99,16 @@ export const layer = McpToolAccess.toLayer(
               input.attachments,
               projection.messages.flatMap((message) => message.attachments),
             );
-            const commandId = yield* newCommandId();
+            const commandId =
+              input.clientRequestId === undefined
+                ? yield* newCommandId()
+                : stableCommandId({
+                    scope,
+                    operation: `thread-attachments:${projection.thread.id}`,
+                    requestKey: input.clientRequestId,
+                  });
             const messageId = MessageId.make(commandId);
+            const context = railsMessageContext(input.context);
             const result = yield* ThreadMessageIntake.sendToThread({
               projectId: projection.thread.projectId,
               threadId: projection.thread.id,
@@ -106,6 +116,7 @@ export const layer = McpToolAccess.toLayer(
               messageId,
               ...mcpMessageSender(scope),
               text: input.message ?? "",
+              ...(context === undefined ? {} : { context }),
               attachments,
               mode: input.mode ?? "auto",
               createdBy: "agent",

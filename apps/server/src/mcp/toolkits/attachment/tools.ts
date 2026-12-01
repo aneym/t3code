@@ -7,7 +7,9 @@ import {
   RunId,
   ThreadId,
   OrchestrationV2RunStatus,
+  OrchestratorMcpClientRequestId,
   OrchestratorMcpFailure,
+  OrchestratorMcpMessageContext,
   ThreadSendDelivery,
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -49,10 +51,12 @@ const AttachmentSendTool = Tool.make("t3_thread_send_attachments", {
   ...shared,
   dependencies: [...shared.dependencies, DocumentText.DocumentText],
   description:
-    "Send uploaded attachments as a new message to a thread. No retry key. Target modes cannot exceed yours. Success does not mean the provider read them or finished.",
+    "Send uploaded attachments as a new message to a thread. Pass context for agent-only background and clientRequestId to retry the same send without duplicating it. Target modes cannot exceed yours.",
   parameters: Schema.Struct({
     threadId: Schema.optional(ThreadId),
     message: Schema.optional(Schema.String.check(Schema.isMaxLength(120000))),
+    context: Schema.optional(OrchestratorMcpMessageContext),
+    clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
     mode: Schema.optional(Schema.Literals(["auto", "queue", "steer", "restart"])),
     attachments: Schema.Array(McpAttachmentInput).check(
       Schema.isMinLength(1),
