@@ -448,6 +448,11 @@ export function planFailover(
     anyOther: disconnect,
     now: input.now,
   });
+  if (disconnect && decision.type !== "fallback" && input.allowed(own)) {
+    // No other seat is free: a dropped stream still gets its one retry on the same seat.
+    const same = { label: run.modelSelection.model, modelSelection: run.modelSelection };
+    return { outage, decision: { type: "fallback", from: same, to: same } };
+  }
   return { outage, decision };
 }
 
