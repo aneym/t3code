@@ -8,7 +8,7 @@ export const OrchestrationV2RunFallback = Schema.Struct({
   fromModel: Schema.String,
   toProvider: ProviderInstanceId,
   toModel: Schema.String,
-  reasonKind: Schema.Literals(["no_accounts", "limit", "outage"]),
+  reasonKind: Schema.Literals(["no_accounts", "limit", "outage", "disconnect"]),
   reason: Schema.String,
   resetsAt: Schema.NullOr(Schema.String),
   at: IsoDateTime,

@@ -273,6 +273,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             commandId: yield* newCommandId(),
             createdBy: "agent",
             creationSource: "mcp",
+            modelSelection: input.modelSelection,
           }).pipe(
             Effect.mapError((error) =>
               error._tag === "ThreadContinueNothingToContinueError"

@@ -264,6 +264,8 @@ import { taskCancelAdmission, taskCancelRefusal, taskCancelUpdate } from "./Task
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import { keepsThreadModelSelection } from "./runLocalModelSelection.ts";
+import { runDisconnected } from "./ProviderOutage.ts";
+import { quotaReroute } from "./QuotaFailover.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -1894,19 +1896,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queuedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
-      const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const requestedSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const requestedHeld = usageLimitHoldsQueue(
+        projection,
+        requestedSelection.instanceId,
+        options?.userStarted === true ? undefined : yield* DateTime.now,
+      );
+      const quotaRerouted = quotaReroute({
+        thread: projection.thread,
+        message: queuedMessage,
+        requested: requestedSelection,
+        held: requestedHeld,
+        settings: yield* serverSettings.getSettings.pipe(Effect.orDie),
+        now: DateTime.toEpochMillis(yield* DateTime.now),
+      });
+      const modelSelection = quotaRerouted?.modelSelection ?? requestedSelection;
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
         providerInstanceId: modelSelection.instanceId,
+        ...(quotaRerouted === undefined ? {} : { fallback: quotaRerouted.fallback }),
       };
-      if (
-        usageLimitHoldsQueue(
-          projection,
-          queuedRun.providerInstanceId,
-          options?.userStarted === true ? undefined : yield* DateTime.now,
-        )
-      ) {
+      if (quotaRerouted === undefined && requestedHeld) {
         return;
       }
       if (isRuntimeModeAbove(projection.thread.runtimeMode, runtimeModeCeiling?.maxRuntimeMode)) {
@@ -2526,7 +2537,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : "Provider or model selection changed.";
       yield* writeSystemEvents(
         [
-          ...(selectionChanged && !keepsThreadModelSelection(queuedRun.userMessageId)
+          ...(selectionChanged &&
+          quotaRerouted === undefined &&
+          !keepsThreadModelSelection(queuedRun.userMessageId)
             ? [
                 {
                   type:
@@ -6180,7 +6193,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.dispatchMode.type !== "start_immediately" ||
         source === undefined ||
         (source.status !== "interrupted" &&
-          !(source.status === "failed" && limited?.class === "usage_limit")) ||
+          !(
+            source.status === "failed" &&
+            (limited?.class === "usage_limit" || runDisconnected(source.id, projection.turnItems))
+          )) ||
         latestExecutedRun(projection.runs)?.id !== source.id ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
@@ -6835,6 +6851,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       modelSelection = queueTailModelSelection(projection);
     }
+    const freshReroute =
+      !shouldQueue &&
+      startsOrQueuesRun &&
+      command.manualContinuationOfRunId === undefined &&
+      command.usageLimitContinuationOfRunId === undefined &&
+      command.restartContinuationOfRunId === undefined
+        ? quotaReroute({
+            thread: projection.thread,
+            message: { ...command, id: command.messageId },
+            requested: modelSelection,
+            held: false,
+            settings: yield* serverSettings.getSettings.pipe(Effect.orDie),
+            now: DateTime.toEpochMillis(yield* DateTime.now),
+          })
+        : undefined;
+    if (freshReroute !== undefined) modelSelection = freshReroute.modelSelection;
+    const carried = carriedRunFields(
+      freshReroute === undefined
+        ? command
+        : { ...command, fallback: freshReroute.fallback, runLocalModel: true },
+    );
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
     const sentByUserFromClient =
@@ -7031,7 +7068,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.restartContinuationOfRunId === undefined
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
-        ...carriedRunFields(command),
+        ...carried,
         ...continuedChildLight(projection.runs, command),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
@@ -7221,6 +7258,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     if (
       !keepsThreadModelSelection(command.messageId) &&
+      freshReroute === undefined &&
       (!modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
         projection.thread.providerInstanceId !== modelSelection.instanceId)
     ) {
@@ -7441,7 +7479,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.restartContinuationOfRunId === undefined
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
-        ...carriedRunFields(command),
+        ...carried,
         ...continuedChildLight(projection.runs, command),
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
@@ -8232,7 +8270,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.restartContinuationOfRunId === undefined
         ? {}
         : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
-      ...carriedRunFields(command),
+      ...carried,
       ...continuedChildLight(projection.runs, command),
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),

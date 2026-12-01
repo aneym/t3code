@@ -20,11 +20,13 @@ export const carriedRunFields = (command: {
   readonly messageId: string;
   readonly usageLimitContinuationOfRunId?: RunId | undefined;
   readonly fallback?: OrchestrationV2RunFallback | undefined;
+  readonly runLocalModel?: boolean;
 }): Pick<OrchestrationV2Run, "usageLimitContinuationOfRunId" | "fallback"> => ({
   ...(command.usageLimitContinuationOfRunId === undefined
     ? {}
     : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
-  ...(command.fallback === undefined || !keepsThreadModelSelection(command.messageId)
+  ...(command.fallback === undefined ||
+  (command.runLocalModel !== true && !keepsThreadModelSelection(command.messageId))
     ? {}
     : { fallback: command.fallback }),
 });

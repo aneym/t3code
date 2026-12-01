@@ -5,6 +5,8 @@ export const FallbackStep = Schema.Struct({
   label: Schema.String,
   modelSelection: ModelSelection,
   personChatOnly: Schema.optional(Schema.Boolean),
+  /** false: runs on this step fall forward, but nothing falls back onto it. */
+  target: Schema.optional(Schema.Boolean),
 });
 export type FallbackStep = typeof FallbackStep.Type;
 

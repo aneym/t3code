@@ -1,6 +1,7 @@
 import {
   CommandId,
   MessageId,
+  type ModelSelection,
   ThreadId,
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
@@ -13,6 +14,8 @@ import {
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { runDisconnected } from "./ProviderOutage.ts";
+import { ONE_OFF_MODEL_MESSAGE_PREFIX } from "./runLocalModelSelection.ts";
 import type * as ThreadManagement from "./ThreadManagementService.ts";
 
 export class ThreadContinueNothingToContinueError extends Schema.TaggedError<ThreadContinueNothingToContinueError>()(
@@ -20,7 +23,7 @@ export class ThreadContinueNothingToContinueError extends Schema.TaggedError<Thr
   { threadId: ThreadId },
 ) {
   override get message(): string {
-    return "Nothing to continue: the thread is not stopped by a usage limit or an interruption, and its queue is not held.";
+    return "Nothing to continue: the thread is not stopped by a usage limit, a dropped provider stream or an interruption, and its queue is not held.";
   }
 }
 
@@ -40,6 +43,8 @@ export const continueThread = Effect.fn("ThreadContinue.continueThread")(functio
     readonly commandId: CommandId;
     readonly createdBy: OrchestrationV2Actor;
     readonly creationSource: OrchestrationV2CreationSource;
+    /** Run this one turn on another model; the thread keeps its stored model. */
+    readonly modelSelection?: ModelSelection | undefined;
   },
 ) {
   const { runs } = yield* threads.getThreadRecords(input.threadId, ["runs"]);
@@ -53,7 +58,8 @@ export const continueThread = Effect.fn("ThreadContinue.continueThread")(functio
   const continuedRunId =
     latest?.status === "interrupted"
       ? latest.id
-      : (usageLimitBlockedRun(runs, turnItems, null)?.id ?? null);
+      : (usageLimitBlockedRun(runs, turnItems, null)?.id ??
+        (latest?.status === "failed" && runDisconnected(latest.id, turnItems) ? latest.id : null));
   const queueHeld = holdsQueue(runs);
   if (continuedRunId === null && !queueHeld)
     return yield* new ThreadContinueNothingToContinueError({ threadId: input.threadId });
@@ -62,9 +68,14 @@ export const continueThread = Effect.fn("ThreadContinue.continueThread")(functio
     const result = yield* threads.dispatch({
       type: "message.dispatch",
       commandId: input.commandId,
-      messageId: MessageId.make(`continue:${input.commandId}`),
+      messageId: MessageId.make(
+        input.modelSelection === undefined
+          ? `continue:${input.commandId}`
+          : `${ONE_OFF_MODEL_MESSAGE_PREFIX}continue:${input.commandId}`,
+      ),
       threadId: input.threadId,
       manualContinuationOfRunId: continuedRunId,
+      ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
       text: "Continue where you left off.",
       attachments: [],
       dispatchMode: { type: "start_immediately" },
