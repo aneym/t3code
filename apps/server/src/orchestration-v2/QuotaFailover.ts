@@ -33,6 +33,8 @@ const FALLBACK_CHAIN_FILE = "model-fallback-chain.json";
 const COOLDOWN_FILE = "quota-cooldowns.json";
 const BACKOFF_MS = 2 * 60_000;
 const MAX_BACKOFF_MS = 30 * 60_000;
+/** A cooling seat lets one real turn try it this often, so it recovers before a stale reset. */
+const PROBE_INTERVAL_MS = 5 * 60_000;
 const MAIN_THREADS_TTL_MS = 60_000;
 const ABANDONED_LIMIT = 2_000;
 const MAX_SERIES = 8;
@@ -60,6 +62,7 @@ interface Cooldown {
   readonly observedAt: number;
   readonly strikes: number;
   readonly resetsAt?: string | undefined;
+  readonly probedAt?: number | undefined;
 }
 
 export type OutageReason = OrchestrationV2RunFallback["reasonKind"];
@@ -229,8 +232,22 @@ function makeState() {
         observedAt: now,
         strikes,
         ...(Number.isFinite(reset) && reset > now ? { resetsAt } : {}),
+        ...(previous?.probedAt === undefined ? {} : { probedAt: previous.probedAt }),
       });
       persist();
+    },
+    /**
+     * Half-open: a cooling seat lends one turn per interval to its own model, claimed here
+     * synchronously so a burst of starts sends only one. A quota error on that turn falls over
+     * as usual; a native success clears the cooldown through `succeeded`.
+     */
+    probe(instanceId: string, now: number): boolean {
+      const record = cooling(instanceId, now);
+      if (record === undefined) return false;
+      if (now - Math.max(record.observedAt, record.probedAt ?? 0) < PROBE_INTERVAL_MS) return false;
+      cooldowns.set(instanceId, { ...record, probedAt: now });
+      persist();
+      return true;
     },
     /** A native success on the seat, started after the outage was seen, proves it is back. */
     succeeded(instanceId: string, startedAt: number) {
@@ -497,6 +514,7 @@ export function quotaReroute(
     now: input.now,
   });
   if (decision.type !== "fallback") return undefined;
+  if (!input.held && quotaFailoverState.probe(requested.instanceId, input.now)) return undefined;
   return {
     modelSelection: decision.to.modelSelection,
     fallback: {
