@@ -36,6 +36,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { fallbackMessageId } from "./runLocalModelSelection.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as OrchestratorDispatch from "./OrchestratorDispatchError.ts";
 import * as OrchestratorErrors from "./OrchestratorErrors.ts";
@@ -200,11 +201,18 @@ it.effect(
   },
 );
 
-it.effect("waitForThread follows a restart continuation instead of the cut run", () =>
+const cutRunId = RunId.make("run:thread-management:wait-restart");
+it.effect.each([
+  ["a restart continuation instead of the cut run", { restartContinuationOfRunId: cutRunId }],
+  [
+    "a quota fallback resend instead of the failed run",
+    { userMessageId: fallbackMessageId(cutRunId) },
+  ],
+] as const)("waitForThread follows %s", ([, link]) =>
   Effect.gen(function* () {
+    const runId = cutRunId;
     const projectId = ProjectId.make("project:thread-management:wait-restart");
     const threadId = ThreadId.make("thread:thread-management:wait-restart");
-    const runId = RunId.make("run:thread-management:wait-restart");
     const continuationId = RunId.make("run:thread-management:wait-restart:2");
     const subscribed = yield* Deferred.make<void>();
     const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
@@ -212,6 +220,7 @@ it.effect("waitForThread follows a restart continuation instead of the cut run",
       id: RunId;
       status: OrchestrationV2Run["status"];
       restartContinuationOfRunId?: RunId;
+      userMessageId?: string;
     }> = [{ id: runId, status: "cancelled" }];
     let pending = true;
     const stored = (sequence: number, event: object) =>
@@ -250,7 +259,7 @@ it.effect("waitForThread follows a restart continuation instead of the cut run",
       .waitForThread({ projectId, threadId, runId, timeoutMs: 60 * 60 * 1_000 })
       .pipe(Effect.forkChild);
     yield* Deferred.await(subscribed);
-    const continuation = { id: continuationId, restartContinuationOfRunId: runId };
+    const continuation = { id: continuationId, ...link };
     runs = [...runs, { ...continuation, status: "running" }];
     pending = false;
     yield* Queue.offer(

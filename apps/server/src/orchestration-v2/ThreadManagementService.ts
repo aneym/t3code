@@ -89,7 +89,8 @@ import {
   type ThreadSendInput,
   type ThreadSendResult,
 } from "./ThreadSend.ts";
-import { latestRestartContinuation, waitRunsFilter } from "./ThreadWaitRuns.ts";
+import { latestContinuation, waitRunsFilter } from "./ThreadWaitRuns.ts";
+import { fallbackSourceRunId, QUOTA_EXHAUSTED_MESSAGE_PREFIX } from "./runLocalModelSelection.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { projectTurnItemForDetail } from "./WireProjection.ts";
 import { reopenCancelledTask } from "./TaskCancel.ts";
@@ -777,7 +778,7 @@ const make = Effect.gen(function* () {
           runId: selectedRun.id,
         });
       }
-      const run = latestRestartContinuation(runs, current);
+      const run = latestContinuation(runs, current);
       const pending =
         isTerminalRunStatus(run.status) && (yield* orchestrator.restartContinuationPending(run));
       return { run, pending, settled: isTerminalRunStatus(run.status) && !pending };
@@ -827,6 +828,7 @@ const make = Effect.gen(function* () {
           [
             "run.updated",
             "thread.deleted",
+            "message.updated",
             ...(untilDelegatedWorkSettled
               ? (["subagent.updated", "provider-thread.updated"] as const)
               : []),
@@ -841,12 +843,14 @@ const make = Effect.gen(function* () {
         { concurrency: "unbounded" },
       ).pipe(
         Stream.mapError(loadError),
-        Stream.filter(
-          (stored) =>
-            untilDelegatedWorkSettled ||
-            stored.event.type !== "run.updated" ||
-            stored.event.payload.id === selectedRun.id ||
-            stored.event.payload.restartContinuationOfRunId !== undefined,
+        Stream.filter((stored) =>
+          stored.event.type === "message.updated"
+            ? stored.event.payload.id.startsWith(QUOTA_EXHAUSTED_MESSAGE_PREFIX)
+            : untilDelegatedWorkSettled ||
+              stored.event.type !== "run.updated" ||
+              stored.event.payload.id === selectedRun.id ||
+              stored.event.payload.restartContinuationOfRunId !== undefined ||
+              fallbackSourceRunId(stored.event.payload.userMessageId) !== undefined,
         ),
       ),
       initial.pending

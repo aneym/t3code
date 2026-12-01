@@ -6,12 +6,17 @@ import {
   isDelegatedAppThread,
   type ModelSelection,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
   type OrchestrationV2RunFallback,
+  type OrchestrationV2ThreadProjection,
   resolveProviderInstanceEnabled,
   type ServerSettings,
 } from "@t3tools/contracts";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Schema from "effect/Schema";
 
+import { poolFailureDetail, poolResetAt } from "../provider/poolExhaustion.ts";
 import {
   decideFallback,
   type FallbackDecision,
@@ -19,13 +24,17 @@ import {
   type PoolState,
   stepIndex,
 } from "./ModelFallbackChain.ts";
-import { keepsThreadModelSelection } from "./runLocalModelSelection.ts";
+import { quotaNoticeReply, runDisconnected } from "./ProviderOutage.ts";
+import { fallbackSourceRunId, keepsThreadModelSelection } from "./runLocalModelSelection.ts";
 
 const FALLBACK_CHAIN_FILE = "model-fallback-chain.json";
 const COOLDOWN_FILE = "quota-cooldowns.json";
 const BACKOFF_MS = 2 * 60_000;
 const MAX_BACKOFF_MS = 30 * 60_000;
 const MAIN_THREADS_TTL_MS = 60_000;
+const ABANDONED_LIMIT = 2_000;
+const MAX_SERIES = 8;
+const OVERLOADED = /^api_error_5(03|29)$|overloaded/i;
 
 /**
  * `chain` serves person chats; `laneChain` serves lanes, executors, delegated children and
@@ -57,11 +66,7 @@ type Selected = Pick<ModelSelection, "instanceId" | "model">;
 
 const EMPTY: FallbackChains = { person: [], lane: [] };
 
-export function instanceEnabled(
-  settings: ServerSettings,
-  projectId: string,
-  instanceId: string,
-): boolean {
+function instanceEnabled(settings: ServerSettings, projectId: string, instanceId: string): boolean {
   const overrides = settings.projectSettingsOverrides as Readonly<
     Record<string, { readonly providerInstances?: Readonly<Record<string, { enabled?: boolean }>> }>
   >;
@@ -74,6 +79,17 @@ export function instanceEnabled(
   return machine === undefined || resolveProviderInstanceEnabled(machine);
 }
 
+/** A fallback step's seat is configured here and enabled for the project. */
+export const allowedInstance =
+  (
+    configured: ReadonlySet<string> | undefined,
+    settings: ServerSettings | undefined,
+    projectId: string,
+  ) =>
+  (instanceId: string): boolean =>
+    (configured === undefined || configured.has(instanceId)) &&
+    (settings === undefined || instanceEnabled(settings, projectId, instanceId));
+
 function makeState() {
   let stateDir: string | undefined;
   let chains: FallbackChains = EMPTY;
@@ -82,6 +98,8 @@ function makeState() {
   let mainThreadsAt = 0;
   let mainThreadsLoader: (() => Promise<ReadonlySet<string>>) | undefined;
   const cooldowns = new Map<string, Cooldown>();
+  let watchingSince: number | undefined;
+  const abandoned = new Set<string>();
 
   const persist = () => {
     if (stateDir === undefined) return;
@@ -149,6 +167,19 @@ function makeState() {
       refreshMainThreads();
     },
     chains: refreshChains,
+    /** The fallback worker sees the runs that finish from now on. */
+    watch() {
+      watchingSince = Date.now();
+    },
+    /** A run that finished at `completedAt` gets the worker's resend, or its release. */
+    watched(runId: string, completedAt: number): boolean {
+      return watchingSince !== undefined && completedAt >= watchingSince && !abandoned.has(runId);
+    },
+    /** The worker will not resend this run, so its outcome stands. */
+    abandon(runId: string) {
+      abandoned.add(runId);
+      if (abandoned.size > ABANDONED_LIMIT) abandoned.delete(abandoned.values().next().value!);
+    },
     isMainThread(threadId: string): boolean {
       refreshMainThreads();
       return mainThreads.has(threadId);
@@ -205,7 +236,7 @@ export interface AudienceInput {
 }
 
 /** Person chats are an agent's main chat, or a person typing straight into a top-level thread. */
-export function isPersonChat(input: AudienceInput): boolean {
+function isPersonChat(input: AudienceInput): boolean {
   if (input.delegated) return false;
   if (quotaFailoverState.isMainThread(input.threadId)) return true;
   const message = input.message;
@@ -232,7 +263,7 @@ export interface DecideInput {
   readonly now: number;
 }
 
-export function decideFailover(input: DecideInput): FallbackDecision {
+function decideFailover(input: DecideInput): FallbackDecision {
   const { person, lane } = quotaFailoverState.chains();
   const chain = input.personChat ? person : lane;
   if (stepIndex(chain, input.run) < 0) return { type: "none" };
@@ -267,6 +298,129 @@ export function decideFailover(input: DecideInput): FallbackDecision {
     allowed,
     pool,
   });
+}
+
+type Items = OrchestrationV2ThreadProjection["turnItems"];
+
+export interface RunOutage {
+  readonly reason: OutageReason;
+  readonly resetsAt?: string | undefined;
+}
+
+export function runOutage(runId: string, items: Items, nowMs: number): RunOutage | null {
+  const own = items.filter((item) => item.runId === runId);
+  for (const item of own) {
+    if (item.type !== "error" || item.retry !== undefined) continue;
+    const { failure } = item;
+    const resetsAt =
+      failure.resetAt ?? poolResetAt(`${failure.message}\n${failure.code ?? ""}`, nowMs);
+    if (
+      poolFailureDetail(
+        `${failure.message}\n${failure.code ?? ""}`,
+        failure.code === "api_error_503" ? 503 : null,
+        nowMs,
+      ) !== undefined
+    ) {
+      return { reason: "no_accounts", resetsAt };
+    }
+    if (failure.class === "usage_limit") return { reason: "limit", resetsAt };
+    if (failure.class === "provider_error" && OVERLOADED.test(failure.code ?? failure.message)) {
+      return { reason: "outage", resetsAt };
+    }
+  }
+  const last = own.filter((item) => item.type === "assistant_message").at(-1);
+  if (last !== undefined && last.type === "assistant_message" && quotaNoticeReply(last.text)) {
+    return { reason: "limit", resetsAt: poolResetAt(last.text.trim(), nowMs) };
+  }
+  return runDisconnected(runId, items) ? { reason: "disconnect" } : null;
+}
+
+/** The earlier runs this run's quota fallback resends replay, newest first. */
+export function fallbackSeries(
+  run: Pick<OrchestrationV2Run, "userMessageId">,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): ReadonlyArray<OrchestrationV2Run> {
+  const series: Array<OrchestrationV2Run> = [];
+  let cursor = fallbackSourceRunId(run.userMessageId);
+  while (cursor !== undefined && series.length < MAX_SERIES) {
+    const earlier = runs.find((candidate) => candidate.id === cursor);
+    if (earlier === undefined) break;
+    series.push(earlier);
+    cursor = fallbackSourceRunId(earlier.userMessageId);
+  }
+  return series;
+}
+
+interface FailoverInput {
+  readonly run: OrchestrationV2Run;
+  readonly thread: Pick<
+    OrchestrationV2AppThread,
+    | "id"
+    | "projectId"
+    | "modelSelection"
+    | "archivedAt"
+    | "lineage"
+    | "delegatedFrom"
+    | "automationTaskId"
+  >;
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly message: OrchestrationV2ConversationMessage | undefined;
+  /** The run's turn items and those of its `fallbackSeries`. */
+  readonly turnItems: Items;
+  readonly allowed: (instanceId: string) => boolean;
+  readonly headroom?: DecideInput["headroom"];
+  readonly now: number;
+}
+
+/**
+ * What the fallback worker does with a finished run, shared with the delegated-result delivery
+ * that waits for its resend: undefined without an outage, no decision when the run is skipped.
+ */
+export function planFailover(
+  input: FailoverInput,
+): { readonly outage: RunOutage; readonly decision?: FallbackDecision } | undefined {
+  const { run, runs, thread, message } = input;
+  const outage = runOutage(run.id, input.turnItems, input.now);
+  if (outage === null) return undefined;
+  const disconnect = outage.reason === "disconnect";
+  if (
+    thread.archivedAt != null ||
+    message === undefined ||
+    message.role !== "user" ||
+    message.text.trimStart().startsWith("/") ||
+    // A human Stop, a newer run or a run already underway supersedes this one.
+    runs.some((other) => other.status === "queued" && other.queueHoldReason === "stop") ||
+    latestExecutedRun(runs)?.id !== run.id ||
+    (disconnect && run.fallback?.reasonKind === "disconnect")
+  ) {
+    return { outage };
+  }
+  const own = run.modelSelection.instanceId;
+  const out = new Map<string, RunOutage>([[own, outage]]);
+  for (const earlier of fallbackSeries(run, runs)) {
+    const found = runOutage(earlier.id, input.turnItems, input.now);
+    if (found !== null && !out.has(earlier.modelSelection.instanceId)) {
+      out.set(earlier.modelSelection.instanceId, found);
+    }
+  }
+  if (disconnect) out.delete(own);
+  const decision = decideFailover({
+    run: run.modelSelection,
+    stored: thread.modelSelection,
+    personChat: isPersonChat({
+      threadId: thread.id,
+      delegated: isDelegatedAppThread(thread) || thread.automationTaskId != null,
+      message,
+    }),
+    allowed: (step) =>
+      input.allowed(step.modelSelection.instanceId) &&
+      (!disconnect || step.modelSelection.instanceId !== own),
+    out,
+    ...(input.headroom === undefined ? {} : { headroom: input.headroom }),
+    anyOther: disconnect,
+    now: input.now,
+  });
+  return { outage, decision };
 }
 
 export interface RerouteInput {

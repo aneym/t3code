@@ -263,9 +263,22 @@ import { planThreadDeletion } from "./ThreadDeletion.ts";
 import { taskCancelAdmission, taskCancelRefusal, taskCancelUpdate } from "./TaskCancel.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
-import { keepsThreadModelSelection } from "./runLocalModelSelection.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+import {
+  exhaustedMessageId,
+  fallbackMessageId,
+  fallbackSourceRunId,
+  keepsThreadModelSelection,
+} from "./runLocalModelSelection.ts";
 import { runDisconnected } from "./ProviderOutage.ts";
-import { quotaReroute } from "./QuotaFailover.ts";
+import {
+  allowedInstance,
+  fallbackSeries,
+  planFailover,
+  quotaFailoverState,
+  quotaReroute,
+  runOutage,
+} from "./QuotaFailover.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -319,7 +332,10 @@ export interface OrchestratorV2Shape {
     childThreadId: ThreadId,
     taskId?: NodeId,
   ) => Effect.Effect<boolean, OrchestratorProjectionError>;
+  /** Also true while a quota fallback resend of the run is due. */
   readonly restartContinuationPending: (run: OrchestrationV2Run) => Effect.Effect<boolean>;
+  /** Delivers a finished run's delegated outcome that waited on a resend that never came. */
+  readonly deliverRunOutcome: (threadId: ThreadId, runId: RunId) => Effect.Effect<void>;
   readonly awaitRestartContinuation: (run: OrchestrationV2Run) => Effect.Effect<void>;
   readonly dispatch: (
     command: OrchestrationV2ServerCommand,
@@ -1100,6 +1116,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSessions = yield* ProviderSessionManagerV2;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const providerInstances = yield* Effect.serviceOption(ProviderInstanceRegistry);
   const runtimePolicy = yield* RuntimePolicyV2;
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -6356,10 +6373,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       projection = applyToProjection(projection, event);
     }
+    const resentRunId = fallbackSourceRunId(command.messageId);
     const continuedTaskId = projection.runs.find((run) =>
-      command.restartContinuationOfRunId === undefined
-        ? command.senderThreadId === command.threadId && isActiveRun(run)
-        : run.id === command.restartContinuationOfRunId,
+      command.restartContinuationOfRunId !== undefined
+        ? run.id === command.restartContinuationOfRunId
+        : resentRunId !== undefined
+          ? run.id === resentRunId
+          : command.senderThreadId === command.threadId && isActiveRun(run),
     )?.delegatedTaskId;
 
     if (projection.thread.settledOverride !== null) {
@@ -13292,6 +13312,62 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const awaitsRestartContinuation = (run: OrchestrationV2Run) =>
     restartContinuationEffectPending(effectOutbox, run.id);
 
+  /** The fallback worker will resend this run on another seat, as `planFailover` decides. */
+  const awaitsQuotaFallback = Effect.fn("Orchestrator.awaitsQuotaFallback")(
+    function* (run: OrchestrationV2Run) {
+      if (
+        (run.status !== "failed" && run.status !== "completed") ||
+        run.completedAt === null ||
+        !quotaFailoverState.watched(run.id, DateTime.toEpochMillis(run.completedAt))
+      )
+        return false;
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
+      const outageItems = (runIds: ReadonlyArray<RunId>) =>
+        projectionStore
+          .getThreadRecords(run.threadId, ["turnItems"], {
+            turnItemRunIds: runIds,
+            turnItemTypes: ["error", "assistant_message"],
+          })
+          .pipe(Effect.map((records) => records.turnItems));
+      const own = yield* outageItems([run.id]);
+      if (runOutage(run.id, own, now) === null) return false;
+      const records = yield* projectionStore.getThreadRecords(run.threadId, ["runs", "messages"], {
+        messageIds: [
+          run.userMessageId,
+          MessageId.make(fallbackMessageId(run.id)),
+          MessageId.make(exhaustedMessageId(run.id)),
+        ],
+      });
+      if (records.messages.some((message) => message.id !== run.userMessageId)) return false;
+      const series = fallbackSeries(run, records.runs).map((earlier) => earlier.id);
+      const turnItems = series.length === 0 ? own : [...own, ...(yield* outageItems(series))];
+      const configured = Option.isNone(providerInstances)
+        ? undefined
+        : new Set<string>(
+            (yield* providerInstances.value.listInstances).map((instance) => instance.instanceId),
+          );
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      const plan = planFailover({
+        run,
+        thread: records.thread,
+        runs: records.runs,
+        message: records.messages.find((message) => message.id === run.userMessageId),
+        turnItems,
+        allowed: allowedInstance(configured, settings, records.thread.projectId),
+        now,
+      });
+      return plan?.decision?.type === "fallback";
+    },
+    Effect.orElseSucceed(() => false),
+  );
+
+  const awaitsFollowOn = (run: OrchestrationV2Run) =>
+    awaitsRestartContinuation(run).pipe(
+      Effect.flatMap((pending) => (pending ? Effect.succeed(true) : awaitsQuotaFallback(run))),
+    );
+
   const childAwaitsRestartContinuation = (
     runs: ReadonlyArray<OrchestrationV2Run>,
     resultRun: OrchestrationV2Run,
@@ -13303,7 +13379,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           run.id !== settledContinuationOf &&
           (run.id === resultRun.id || runRanAfter(run, resultRun)),
       ),
-      awaitsRestartContinuation,
+      awaitsFollowOn,
     ).pipe(Effect.map((pending) => pending.includes(true)));
 
   const planDelegatedCompletionDelivery = Effect.fn(
@@ -14069,10 +14145,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const finalizeDelegatedCompletionDelivery = Effect.fn(
     "Orchestrator.finalizeDelegatedCompletionDelivery",
-  )(function* (threadId: ThreadId, run: Pick<OrchestrationV2Run, "id" | "status">) {
+  )(function* (threadId: ThreadId, run: OrchestrationV2Run) {
     const { messages, outcome } = yield* readCompletionDeliveries(projectionStore, threadId, run);
+    if (messages.length > 0 && (yield* awaitsQuotaFallback(run))) return;
     for (const message of messages) {
       yield* settleDelegatedCompletionDelivery(threadId, message, outcome);
+    }
+    if (fallbackSourceRunId(run.userMessageId) === undefined) return;
+    // A quota fallback resend settles the wakes the runs it replays held back.
+    const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+    for (const earlier of fallbackSeries(run, runs)) {
+      const held = yield* readCompletionDeliveries(projectionStore, threadId, {
+        id: earlier.id,
+        status: run.status,
+      });
+      for (const message of held.messages) {
+        yield* settleDelegatedCompletionDelivery(threadId, message, outcome);
+      }
     }
   });
 
@@ -15277,6 +15366,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       effect.pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
   );
 
+  const deliverRunOutcome: OrchestratorV2Shape["deliverRunOutcome"] = Effect.fn(
+    "Orchestrator.deliverRunOutcome",
+  )(
+    function* (threadId, runId) {
+      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+        runIds: [runId],
+      });
+      const run = runs[0];
+      if (run === undefined || delegatedTaskTerminalStatus(run.status) === null) return;
+      yield* threadDispatch.withLock(threadId, finalizeDelegatedCompletionDelivery(threadId, run));
+      const parentThreadId = yield* appOwnedSubagentParentThreadId(threadId);
+      if (parentThreadId !== undefined) {
+        yield* threadDispatch.withLock(parentThreadId, finalizeAppOwnedSubagent(threadId));
+      }
+    },
+    (effect, threadId, runId) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to deliver a run outcome held for a quota fallback", {
+            threadId,
+            runId,
+            cause,
+          }),
+        ),
+      ),
+  );
+
   const cancelDelegatedTask: OrchestratorV2Shape["cancelDelegatedTask"] = Effect.fn(
     "Orchestrator.cancelDelegatedTask",
   )(function* (input) {
@@ -15363,9 +15479,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     delegatedTaskResultPending,
     restartContinuationPending: Effect.fn("OrchestratorV2.restartContinuationPending")(
       function (run) {
-        return awaitsRestartContinuation(run).pipe(Effect.orElseSucceed(() => false));
+        return awaitsFollowOn(run).pipe(Effect.orElseSucceed(() => false));
       },
     ),
+    deliverRunOutcome,
     awaitRestartContinuation: Effect.fn("OrchestratorV2.awaitRestartContinuation")(function (run) {
       return effectOutbox.awaitSettled(restartContinuationEffectId(run.id)).pipe(Effect.ignore);
     }),
