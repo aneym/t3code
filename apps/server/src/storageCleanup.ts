@@ -374,8 +374,16 @@ const make = Effect.gen(function* () {
             if (inStore && !inspectRepositories) return empty;
             const stat = yield* fs.lstat(target);
             if (stat.type === "SymbolicLink") return empty;
-            if ((yield* fs.realPath(target)) !== target) return null;
             if (stat.type === "Directory") {
+              // Only a directory is descended into, so only a directory needs the check that no
+              // ancestor turned into a link mid-walk. The native realpath is one threadpool call;
+              // FileSystem.realPath walks every path component with lstat on the event loop, which
+              // held the loop for minutes when a cleanup pass measured worktrees with node_modules.
+              const real = yield* Effect.tryPromise({
+                try: () => NodeFSP.realpath(target),
+                catch: (cause) => new WorktreeDirectoryReadError({ cause }),
+              });
+              if (real !== target) return null;
               if (!inStore) {
                 const names = yield* fs.readDirectory(target);
                 return { target, bytes: 0, names, children: names };
