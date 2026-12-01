@@ -383,6 +383,30 @@ describe("AntigravityAdapterV2 client file system", () => {
         context("fs/read_text_file"),
       );
       assert.equal(sliced.content, "é中🙂");
+      const longLines = Array.from({ length: 2_000 }, (_, index) =>
+        `line ${index + 1} `.padEnd(40, "x"),
+      );
+      yield* fileSystem.writeFileString(insidePath, longLines.join("\n"));
+      const whole = yield* readTextFile(
+        { sessionId: "mock-session-1", path: insidePath },
+        context("fs/read_text_file"),
+      );
+      assert.isAtMost(new TextEncoder().encode(whole.content).length, 32 * 1024);
+      assert.isTrue(whole.content.startsWith(`${longLines[0]}\n${longLines[1]}\n`));
+      assert.match(whole.content, /showed lines 1-(\d+) of 2000\. Read on from line (\d+)/);
+      const ranged = yield* readTextFile(
+        { sessionId: "mock-session-1", path: insidePath, line: 1_001, limit: 1_000 },
+        context("fs/read_text_file"),
+      );
+      assert.isTrue(ranged.content.startsWith(`${longLines[1_000]}\n`));
+      assert.match(ranged.content, /showed lines 1001-\d+ of 2000/);
+      yield* fileSystem.writeFileString(insidePath, "中".repeat(20_000));
+      const oneLongLine = yield* readTextFile(
+        { sessionId: "mock-session-1", path: insidePath },
+        context("fs/read_text_file"),
+      );
+      assert.isAtMost(new TextEncoder().encode(oneLongLine.content).length, 32 * 1024);
+      assert.match(oneLongLine.content, /line 1 of 1 is longer than that/);
       yield* fileSystem.writeFileString(insidePath, "inside");
       for (const [name, bytes] of [
         ["image.png", new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])],
