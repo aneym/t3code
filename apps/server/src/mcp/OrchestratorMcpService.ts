@@ -171,9 +171,9 @@ const SECRET_REQUEST_POLL_INTERVAL_MS = 500;
 const DEFAULT_THREAD_READ_LIMIT = 50;
 const DEFAULT_THREAD_RUN_LIMIT = 10;
 const DEFAULT_THREAD_ITEM_MAX_CHARS = 20_000;
-// Claude Code saves MCP results over ~25k tokens to a file instead of showing them. Bytes, not
-// chars: CJK text runs near one token per char, which a char budget lets through at 30k tokens.
-const THREAD_READ_RESULT_MAX_BYTES = 30_000;
+// A read stays in the caller's context and is re-sent on every later step, so pages stay small and
+// callers page on with nextPosition or textOffset. Bytes, not chars: CJK runs near a token per char.
+const THREAD_READ_RESULT_MAX_BYTES = 16_000;
 
 interface ResolvedTarget {
   readonly modelSelection: ModelSelection;
