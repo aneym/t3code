@@ -149,7 +149,7 @@ export function transientBlockedQueueResumePlan(
     : { status: "due", attempt, providerInstanceId, heldAt, failureClass };
 }
 
-function clearQueueHold(run: OrchestrationV2Run): OrchestrationV2Run {
+export function clearQueueHold(run: OrchestrationV2Run): OrchestrationV2Run {
   const {
     queueHoldReason: _reason,
     queueHeldAt: _heldAt,
