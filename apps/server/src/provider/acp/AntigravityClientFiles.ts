@@ -6,6 +6,37 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 const CLIENT_FILE_MAX_BYTES = 8 * 1024 * 1024;
+// Every read stays in the agent's context and is re-sent uncached-new on each later step.
+const CLIENT_READ_RESULT_MAX_BYTES = 32 * 1024;
+const utf8 = new TextEncoder();
+
+/** Whole lines from `lines` that fit `maxBytes`, or a code-point prefix of the first when none fits. */
+function capReadLines(
+  lines: ReadonlyArray<string>,
+  firstLine: number,
+  totalLines: number,
+  maxBytes: number,
+): string {
+  const shown: Array<string> = [];
+  let bytes = 0;
+  for (const line of lines) {
+    const size = utf8.encode(line).length + (shown.length === 0 ? 0 : 1);
+    if (bytes + size > maxBytes) break;
+    shown.push(line);
+    bytes += size;
+  }
+  if (shown.length === 0) {
+    let partial = "";
+    for (const char of lines[0] ?? "") {
+      bytes += utf8.encode(char).length;
+      if (bytes > maxBytes) break;
+      partial += char;
+    }
+    return `${partial}\n[T3 cut this read at ${CLIENT_READ_RESULT_MAX_BYTES / 1024} KB: line ${firstLine} of ${totalLines} is longer than that and was shown in part. Search the file for what you need instead of reading it whole.]`;
+  }
+  const last = firstLine + shown.length - 1;
+  return `${shown.join("\n")}\n[T3 cut this read at ${CLIENT_READ_RESULT_MAX_BYTES / 1024} KB: showed lines ${firstLine}-${last} of ${totalLines}. Read on from line ${last + 1} with a line range, or search the file for what you need.]`;
+}
 
 function isInsideRoot(path: Path.Path, root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
@@ -99,13 +130,24 @@ export const readAntigravityClientTextFile = Effect.fn("AntigravityClientFiles.r
     }
     const line = input.request.line ?? undefined;
     const limit = input.request.limit ?? undefined;
-    if (line === undefined && limit === undefined) {
+    if (line === undefined && limit === undefined && bytes.length <= CLIENT_READ_RESULT_MAX_BYTES) {
       return { content: text };
     }
     // ACP lines are 1-indexed. `limit` is a line count.
     const lines = text.split("\n");
     const start = Math.max(0, (line ?? 1) - 1);
     const end = limit === undefined ? lines.length : Math.min(lines.length, start + limit);
-    return { content: lines.slice(start, end).join("\n") };
+    const content = lines.slice(start, end).join("\n");
+    if (utf8.encode(content).length <= CLIENT_READ_RESULT_MAX_BYTES) {
+      return { content };
+    }
+    return {
+      content: capReadLines(
+        lines.slice(start, end),
+        start + 1,
+        lines.length,
+        CLIENT_READ_RESULT_MAX_BYTES - 256,
+      ),
+    };
   },
 );
