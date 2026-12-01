@@ -27,7 +27,7 @@ const QUOTA_TAIL =
 const MAX_NOTICE_CHARS = 600;
 
 const DISCONNECT =
-  /stream disconnected before completion|HTTP bridge retired the upstream websocket|error decoding response body|remote compact(?:ion)? (?:task|stream)|compaction stream (?:disconnected|dropped|closed)|Responses stream ended before a terminal event|Provider event stream ended without a root terminal/i;
+  /stream disconnected before completion|HTTP bridge retired the upstream websocket|error decoding response body|remote compact(?:ion)? (?:task|stream)|compaction stream (?:disconnected|dropped|closed)|Responses stream ended before a terminal event|Provider event stream ended without a root terminal|process terminated by signal|process exited unexpectedly/i;
 
 /** A reply that is only a provider quota notice, or ends in one. */
 export function quotaNoticeReply(text: string): boolean {
