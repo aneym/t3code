@@ -1,8 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off -- Synchronous seat state shared by the queue start and the fallback worker; the files are advisory.
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import {
+  AGENT_HOME_HANDLE_PATTERN,
   isDelegatedAppThread,
   type ModelSelection,
   type OrchestrationV2AppThread,
@@ -90,13 +92,43 @@ export const allowedInstance =
     (configured === undefined || configured.has(instanceId)) &&
     (settings === undefined || instanceEnabled(settings, projectId, instanceId));
 
+const boundThreadId = (value: unknown): string[] => {
+  const threadId = (value as { readonly thread_id?: unknown } | null | undefined)?.thread_id;
+  return typeof threadId === "string" && threadId.length > 0 ? [threadId] : [];
+};
+
+// Lenient on purpose: one unreadable home must not hide every other agent's main chat.
+function readMainThreads(): ReadonlySet<string> {
+  const root =
+    process.env.T3CODE_AGENT_HOMES_DIR ?? NodePath.join(NodeOS.homedir(), ".agent-rails", "agents");
+  const threads = new Set<string>();
+  let handles: ReadonlyArray<string> = [];
+  try {
+    handles = NodeFS.readdirSync(root).filter((handle) => AGENT_HOME_HANDLE_PATTERN.test(handle));
+  } catch {
+    return threads;
+  }
+  for (const handle of handles) {
+    try {
+      const doc = JSON.parse(
+        NodeFS.readFileSync(NodePath.join(root, handle, "agent.json"), "utf8"),
+      ) as { readonly t3?: { readonly office?: unknown } | null };
+      for (const threadId of [...boundThreadId(doc?.t3), ...boundThreadId(doc?.t3?.office)]) {
+        threads.add(threadId);
+      }
+    } catch {
+      // Skip a home without a readable agent.json.
+    }
+  }
+  return threads;
+}
+
 function makeState() {
   let stateDir: string | undefined;
   let chains: FallbackChains = EMPTY;
   let chainMtime = -1;
   let mainThreads: ReadonlySet<string> = new Set();
-  let mainThreadsAt = 0;
-  let mainThreadsLoader: (() => Promise<ReadonlySet<string>>) | undefined;
+  let mainThreadsAt: number | undefined;
   const cooldowns = new Map<string, Cooldown>();
   let watchingSince: number | undefined;
   const abandoned = new Set<string>();
@@ -133,13 +165,9 @@ function makeState() {
 
   const refreshMainThreads = () => {
     const now = Date.now();
-    if (mainThreadsLoader === undefined || now - mainThreadsAt < MAIN_THREADS_TTL_MS) return;
+    if (mainThreadsAt === undefined || now - mainThreadsAt < MAIN_THREADS_TTL_MS) return;
     mainThreadsAt = now;
-    mainThreadsLoader()
-      .then((threads) => {
-        mainThreads = threads;
-      })
-      .catch(() => undefined);
+    mainThreads = readMainThreads();
   };
 
   const cooling = (instanceId: string, now: number): Cooldown | undefined => {
@@ -148,9 +176,8 @@ function makeState() {
   };
 
   return {
-    init(dir: string, loadMainThreads: () => Promise<ReadonlySet<string>>) {
+    init(dir: string) {
       stateDir = dir;
-      mainThreadsLoader = loadMainThreads;
       try {
         const raw = JSON.parse(
           NodeFS.readFileSync(NodePath.join(dir, COOLDOWN_FILE), "utf8"),
@@ -164,7 +191,8 @@ function makeState() {
         // No saved cooldowns yet.
       }
       refreshChains();
-      refreshMainThreads();
+      mainThreadsAt = Date.now();
+      mainThreads = readMainThreads();
     },
     chains: refreshChains,
     /** The fallback worker sees the runs that finish from now on. */

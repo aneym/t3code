@@ -10,7 +10,6 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
-import { readAgentMainThreads } from "../agents/AgentHomeFiles.ts";
 import * as ServerConfig from "../config.ts";
 import { probePoolHeadroom } from "../provider/poolHeadroom.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
@@ -74,7 +73,7 @@ const makeHandler = Effect.gen(function* () {
   const instances = yield* Effect.serviceOption(ProviderInstanceRegistry);
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const { stateDir } = yield* ServerConfig.ServerConfig;
-  quotaFailoverState.init(stateDir, () => readAgentMainThreads());
+  quotaFailoverState.init(stateDir);
   const handled = new Set<string>();
 
   const readSettings = Option.match(serverSettings, {
