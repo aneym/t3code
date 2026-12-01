@@ -170,6 +170,25 @@ function sendPromptWhenIdle<A>(
   );
 }
 
+function addAcpPromptUsage(
+  previous: EffectAcpSchema.Usage | undefined,
+  next: EffectAcpSchema.Usage | undefined,
+): EffectAcpSchema.Usage | undefined {
+  if (previous === undefined || next === undefined) return next ?? previous;
+  const merged: { -readonly [K in keyof EffectAcpSchema.Usage]: EffectAcpSchema.Usage[K] } = {
+    ...next,
+    totalTokens: previous.totalTokens + next.totalTokens,
+    inputTokens: previous.inputTokens + next.inputTokens,
+    outputTokens: previous.outputTokens + next.outputTokens,
+  };
+  for (const key of ["thoughtTokens", "cachedReadTokens", "cachedWriteTokens"] as const) {
+    const before = previous[key];
+    const after = next[key];
+    if (before != null || after != null) merged[key] = (before ?? 0) + (after ?? 0);
+  }
+  return merged;
+}
+
 /**
  * Emit first chunks and segment-close events immediately; coalesce later chunks into full-text snapshots.
  * This avoids quadratic output; scheduled flushes can run late under host load.
@@ -346,6 +365,16 @@ export interface AcpAdapterV2Flavor {
       result: EffectAcpSchema.PromptResponse,
     ) => Effect.Effect<OrchestrationV2ProviderFailure | undefined>
   >;
+  /**
+   * The agent can end a prompt right after tool results with no reply (an empty completion
+   * or a native hook ending the turn). Such a prompt gets one in-turn continue; a second
+   * silent end fails the turn instead of completing it.
+   */
+  readonly continueAfterSilentToolStop?: {
+    readonly continuePrompt: string;
+    readonly retryMessage: string;
+    readonly failureMessage: string;
+  };
   readonly requiresSignIn?: (cause: unknown) => boolean;
   /**
    * Runs before attachment paths, T3 instructions and native slash-command detection,
@@ -1468,6 +1497,9 @@ interface ActiveAcpTurn {
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
   readonly promptStarted: Deferred.Deferred<void, never>;
   promptUsage: EffectAcpSchema.Usage | undefined;
+  /** Root tool calls the agent has not followed with assistant text yet. */
+  readonly toolCallsAwaitingReply: Set<string>;
+  silentToolStopContinued: boolean;
   backgroundFinalizeGeneration: number;
   /** The agent's own id for this turn's prompt, from `forkFromTurn.nativeTurnId`. */
   nativePromptId: string | undefined;
@@ -5510,6 +5542,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 ) {
                   context.earlyInjectedReportObserved = true;
                 }
+                if (text.trim().length > 0) context.toolCallsAwaitingReply.clear();
                 yield* appendText(context, "assistant", text, update.messageId);
               }
               break;
@@ -5531,6 +5564,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   return display === undefined ? [] : [display];
                 })
                 .join("\n");
+              if (update.sessionUpdate === "agent_message" && text.trim().length > 0) {
+                context.toolCallsAwaitingReply.clear();
+              }
               yield* replaceText(
                 context,
                 update.sessionUpdate === "user_message"
@@ -5665,6 +5701,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const parsed = parseSessionUpdateEvent(notification);
               for (const event of parsed.events) {
                 if (event._tag === "ToolCallUpdated") {
+                  if (!context.tools.has(event.toolCall.toolCallId)) {
+                    context.toolCallsAwaitingReply.add(event.toolCall.toolCallId);
+                  }
                   yield* emitTool(context, event.toolCall);
                 } else if (event._tag === "PlanUpdated") {
                   yield* emitPlan(context, event.payload);
@@ -8394,6 +8433,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
+              toolCallsAwaitingReply: new Set(),
+              silentToolStopContinued: false,
               backgroundFinalizeGeneration: 0,
               nativePromptId: undefined,
               lastProgressAt: 0,
@@ -8549,6 +8590,37 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const compactSession = isCompactionMessage(turnInput.message)
               ? flavor.compactSession
               : undefined;
+            const silentToolStop =
+              compactSession === undefined ? flavor.continueAfterSilentToolStop : undefined;
+            // Capture usage only before finalize: a late response must not flip a settled turn.
+            const capturePromptUsage = (result: EffectAcpSchema.PromptResponse) =>
+              Effect.sync(() => {
+                if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
+                  context.promptUsage = addAcpPromptUsage(
+                    context.promptUsage,
+                    result.usage ?? undefined,
+                  );
+                }
+              });
+            const continueSilentToolStop = Effect.gen(function* () {
+              // A Stop that landed after the first prompt settled found nothing to cancel.
+              if (silentToolStop === undefined || context.interrupted || context.finalized) {
+                yield* runRuntimeCallbackAtGeneration(
+                  promptGeneration,
+                  context.finalized ? Effect.void : finalizeTurn(context, "interrupted"),
+                );
+                return Option.none<EffectAcpSchema.PromptResponse>();
+              }
+              context.lastProgressAt = yield* Clock.currentTimeMillis;
+              const result = yield* sendPromptWhenIdle(context, () =>
+                runtime.prompt(
+                  { prompt: [{ type: "text", text: silentToolStop.continuePrompt }] },
+                  promptOptions,
+                ),
+              );
+              yield* capturePromptUsage(result);
+              return Option.some(result);
+            });
             yield* (
               compactSession === undefined
                 ? sendPromptWhenIdle(context, () =>
@@ -8560,22 +8632,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   )
             ).pipe(
               // Settle the wire before the completion callback's permit so a settled-soft
-              // Stop sees the native return. Capture usage only before finalize: a late
-              // response must not flip a settled turn.
+              // Stop sees the native return.
               Effect.tap((result) =>
-                Effect.sync(() => {
-                  if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
-                    context.promptUsage = result.usage ?? undefined;
-                  }
-                }).pipe(
+                capturePromptUsage(result).pipe(
                   Effect.andThen(
                     Deferred.succeed(context.promptWireSettled, undefined).pipe(Effect.asVoid),
                   ),
                 ),
               ),
               Effect.tap(() => options.testHooks?.afterPromptWireSettled?.() ?? Effect.void),
-              Effect.flatMap((result) =>
-                runRuntimeCallbackAtGeneration(
+              Effect.flatMap(function settlePrompt(
+                result: EffectAcpSchema.PromptResponse,
+              ): Effect.Effect<void, EffectAcpErrors.AcpError> {
+                return runRuntimeCallbackAtGeneration(
                   promptGeneration,
                   Effect.gen(function* () {
                     // Record delivery only for this runtime: a replacement can reuse the session id.
@@ -8664,13 +8733,63 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       );
                       return;
                     }
+                    if (
+                      silentToolStop !== undefined &&
+                      status === "completed" &&
+                      flavor.deferFinalizeForBackgroundWork !== true &&
+                      context.toolCallsAwaitingReply.size > 0
+                    ) {
+                      yield* Effect.logWarning("orchestration-v2.acp-silent-tool-stop", {
+                        driver,
+                        providerSessionId: input.providerSessionId,
+                        providerTurnId,
+                        stopReason: result.stopReason,
+                        toolCallsAwaitingReply: context.toolCallsAwaitingReply.size,
+                        continued: context.silentToolStopContinued,
+                      });
+                      if (!context.silentToolStopContinued) {
+                        context.silentToolStopContinued = true;
+                        context.providerRetry = {
+                          failure: makeProviderFailure({
+                            class: "provider_error",
+                            message: silentToolStop.retryMessage,
+                            retryable: true,
+                          }),
+                          retry: { attempt: 1, maxAttempts: 1, retryDelayMs: null },
+                          startedAt: yield* DateTime.now,
+                          itemOrdinal: yield* resolveItemOrdinal(
+                            context,
+                            `terminal-failure:${context.providerTurnId}`,
+                          ),
+                        };
+                        yield* emitProviderRetry(context, "running");
+                        return "continue" as const;
+                      }
+                      yield* finalizeTurn(
+                        context,
+                        "failed",
+                        makeProviderFailure({
+                          class: "provider_error",
+                          message: silentToolStop.failureMessage,
+                          retryable: true,
+                        }),
+                      );
+                      return;
+                    }
                     yield* finalizeTurn(context, status);
                   }),
                 ).pipe(
-                  Effect.andThen(() => options.testHooks?.afterPromptCallback?.() ?? Effect.void),
-                  Effect.asVoid,
-                ),
-              ),
+                  Effect.flatMap((outcome) =>
+                    Option.isSome(outcome) && outcome.value === "continue"
+                      ? continueSilentToolStop.pipe(
+                          Effect.flatMap(
+                            Option.match({ onNone: () => Effect.void, onSome: settlePrompt }),
+                          ),
+                        )
+                      : (options.testHooks?.afterPromptCallback?.() ?? Effect.void),
+                  ),
+                );
+              }),
               Effect.catchCause((cause) =>
                 runRuntimeCallbackAtGeneration(
                   promptGeneration,

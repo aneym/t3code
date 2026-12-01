@@ -730,6 +730,10 @@ describe("AntigravityAdapterV2 html_render pages", () => {
                     status: "completed",
                     rawOutput: "Summary of published",
                   });
+                  yield* send({
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "Published the report." },
+                  });
                   return { stopReason: "end_turn" as const };
                 }),
             })),
@@ -974,6 +978,10 @@ describe("AntigravityAdapterV2 subagent reads", () => {
                       rawOutput: stepError,
                     });
                   }
+                  yield* update({
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "The reads failed." },
+                  });
                   return { stopReason: "end_turn" as const };
                 }),
             })),

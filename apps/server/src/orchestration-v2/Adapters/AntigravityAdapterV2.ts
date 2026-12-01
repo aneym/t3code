@@ -320,6 +320,16 @@ export function makeAntigravityAcpAdapterFlavor(
     requiresSignIn: isAntigravitySignInRequiredError,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
+    // A PreInvocation hook returning terminationBehavior "terminate", or an empty completion,
+    // ends the prompt with end_turn right after tool results and no reply.
+    continueAfterSilentToolStop: {
+      continuePrompt:
+        "Your previous step ended right after your tool calls, before you replied. Continue from the tool results and finish with your reply.",
+      retryMessage:
+        "Antigravity stopped after its tool calls without replying. Asking it to continue.",
+      failureMessage:
+        "Antigravity stopped after its tool calls without replying, and again after one retry.",
+    },
     // 1.4.5 returns the root trajectory's Gemini usageMetadata delta; 1.4.1 returns none.
     reportsPerTurnPromptUsage: true,
     geminiPromptUsage: true,

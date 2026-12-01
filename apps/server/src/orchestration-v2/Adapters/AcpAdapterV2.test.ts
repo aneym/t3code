@@ -1393,6 +1393,124 @@ describe("AcpAdapterV2", () => {
       assert.equal(watchedSessions[0], watchedSessions[1]);
     }).pipe(Effect.provide(layerTest)),
   );
+  it.live.each(["replies", "stays silent"] as const)(
+    "continues an end_turn that follows tool calls with no reply once, then the agent %s",
+    (outcome) =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-test-silent-tool-stop");
+        const threadId = ThreadId.make("thread-acp-silent-tool-stop");
+        let notify: Parameters<
+          AcpSessionRuntime.AcpSessionRuntime["Service"]["handleSessionUpdate"]
+        >[0];
+        const promptTexts: Array<string> = [];
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            continueAfterSilentToolStop: {
+              continuePrompt: "Continue from the tool results.",
+              retryMessage: "Stopped after tools; continuing.",
+              failureMessage: "Stopped after tools twice.",
+            },
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              mockAgentPath: yield* bundledMockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    notify = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                prompt: (payload) =>
+                  Effect.gen(function* () {
+                    promptTexts.push(
+                      payload.prompt
+                        .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                        .join("\n"),
+                    );
+                    const send = (update: EffectAcpSchema.SessionUpdate) =>
+                      notify({ sessionId: "mock-session-1", update });
+                    if (promptTexts.length === 1) {
+                      yield* send({
+                        sessionUpdate: "agent_thought_chunk",
+                        content: { type: "text", text: "Checking the queue." },
+                      });
+                      yield* send({
+                        sessionUpdate: "tool_call",
+                        toolCallId: "queue-list",
+                        kind: "other",
+                        title: "t3_queue",
+                        status: "pending",
+                      });
+                      yield* send({
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: "queue-list",
+                        status: "completed",
+                      });
+                    } else if (outcome === "replies") {
+                      yield* send({
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "The queue is empty." },
+                      });
+                    }
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-silent-tool-stop"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 1,
+          }),
+        );
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        assert.deepEqual(promptTexts.slice(1), ["Continue from the tool results."]);
+        const retries = events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "error"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.equal(retries[0]?.status, "running");
+        assert.equal(retries[0]?.failure.message, "Stopped after tools; continuing.");
+        const terminal = events.at(-1);
+        if (terminal?.type !== "turn.terminal") return assert.fail("expected a terminal");
+        if (outcome === "replies") {
+          assert.equal(terminal.status, "completed");
+          assert.equal(retries.at(-1)?.status, "completed");
+        } else {
+          assert.equal(terminal.status, "failed");
+          assert.equal(terminal.failure?.message, "Stopped after tools twice.");
+        }
+      }).pipe(Effect.provide(layerTest)),
+  );
   it.live("retains returned usage when Stop finalizes before the prompt callback", () =>
     Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make("acp-test-prompt-usage-stop");
