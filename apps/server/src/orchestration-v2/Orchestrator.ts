@@ -1263,6 +1263,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
       );
 
+  // A provider switch hands the new provider every run since it last saw the thread, which can
+  // predate the window. It needs every run, provider turn and session, not every node, message and
+  // turn item: the handoff reads its own items. Reading those too held the dispatch gate for
+  // seconds on a long thread.
+  const readCommandProjectionWithAllRuns = (
+    threadId: ThreadId,
+    recent: NonNullable<ProjectionRecordFilter["recentRuns"]>,
+  ) =>
+    Effect.all([
+      readCommandProjection(threadId, recent),
+      projectionStore
+        .getThreadRecords(
+          threadId,
+          ["runs", "providerTurns", "providerSessions"],
+          commandProjectionFilter(),
+        )
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
+    ]).pipe(
+      Effect.map(
+        ([windowed, history]): OrchestrationV2ThreadProjection => ({
+          ...windowed,
+          runs: history.runs,
+          providerTurns: history.providerTurns,
+          providerSessions: history.providerSessions,
+        }),
+      ),
+    );
+
   const notificationTasks = (
     threadId: ThreadId,
     message: Pick<OrchestrationV2ConversationMessage, "delegatedCompletion">,
@@ -1337,9 +1365,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId: ThreadId,
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
       recent?: ProjectionRecordFilter["recentRuns"],
+      allRuns = false,
     ) {
       const pending = (yield* Ref.get(events)).filter((event) => event.threadId === threadId);
-      const stored = yield* Effect.option(readCommandProjection(threadId, recent));
+      const stored = yield* Effect.option(
+        allRuns && recent !== undefined
+          ? readCommandProjectionWithAllRuns(threadId, recent)
+          : readCommandProjection(threadId, recent),
+      );
       let projection: OrchestrationV2ThreadProjection;
       if (Option.isSome(stored)) {
         projection = stored.value;
@@ -6201,7 +6234,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       activeProviderInstanceId !==
         (command.modelSelection ?? projection.thread.modelSelection).instanceId
     ) {
-      projection = yield* getProjectionWithPendingEvents(command.threadId, events);
+      projection = yield* getProjectionWithPendingEvents(
+        command.threadId,
+        events,
+        command.idleCompaction === undefined ? messageDispatchWindow(command) : undefined,
+        true,
+      );
     }
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);
@@ -6441,13 +6479,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...userMessages,
       ...projection.turnItems.flatMap((item) => (item.type === "user_message" ? [item] : [])),
     ].every(isNativeMaintenanceCommand)
-      ? projectionStore
-          .getThreadRecords(command.threadId, ["messages"], { messageRoles: ["user"] })
-          .pipe(
-            Effect.map(({ messages }) => [...messages, ...userMessages]),
-            Effect.map((all) => all.length > 0 && all.every(isNativeMaintenanceCommand)),
-            mapDispatchError(command),
-          )
+      ? projectionStore.getUserMessageKinds(command.threadId).pipe(
+          Effect.map(
+            ({ hasUserMessage, hasPrompt }) =>
+              (hasUserMessage || userMessages.length > 0) && !hasPrompt,
+          ),
+          mapDispatchError(command),
+        )
       : Effect.succeed(false);
     if (
       !isNativeMaintenanceCommand(command) &&

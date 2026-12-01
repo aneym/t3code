@@ -528,6 +528,13 @@ export interface ProjectionStoreV2Shape {
     options: ProjectionTimelinePageOptions,
   ) => Effect.Effect<ProjectionTimelinePage, ProjectionStoreV2Error>;
   readonly getMessageCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
+  /** Whether the thread stores any user message, and any that is not a bare `/compact` or `/logout`. */
+  readonly getUserMessageKinds: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    { readonly hasUserMessage: boolean; readonly hasPrompt: boolean },
+    ProjectionStoreV2Error
+  >;
   /** Bytes of tool output a transcript export is sure to hold, or 0 when it can fit in `limit`. */
   readonly getTranscriptByteFloor: (
     threadId: ThreadId,
@@ -6003,6 +6010,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.map((rows) => rows[0]?.count ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+    // Mirrors isNativeMaintenanceCommand. Each EXISTS stops at its first match instead of decoding
+    // every user message of a long thread.
+    const getUserMessageKinds: ProjectionStoreV2Shape["getUserMessageKinds"] = (
+      threadId,
+    ) =>
+      sql<{ readonly any_user: number; readonly prompt: number }>`
+        SELECT
+          EXISTS(
+            SELECT 1 FROM orchestration_v2_projection_messages
+            WHERE thread_id = ${threadId} AND role = 'user'
+          ) AS any_user,
+          EXISTS(
+            SELECT 1 FROM orchestration_v2_projection_messages
+            WHERE thread_id = ${threadId} AND role = 'user'
+              AND (lower(trim(json_extract(payload_json, '$.text'), ${javascriptTrimWhitespace}))
+                  NOT IN ('/compact', '/logout')
+                OR COALESCE(json_array_length(payload_json, '$.attachments'), 0) > 0)
+          ) AS prompt
+      `.pipe(
+        Effect.map((rows) => ({
+          hasUserMessage: rows[0]?.any_user === 1,
+          hasPrompt: rows[0]?.prompt === 1,
+        })),
+        Effect.mapError(controlReadError(threadId)),
+      );
     // Tool output reaches the export unchanged, so the bytes of its text, also inside a structured
     // result, are a floor for the export. Other stored bytes are not: decoding drops fields. A
     // rolled back run is the only way the export hides a tool row, and rows a fork inherits only
@@ -8917,6 +8949,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),
       isNodeStored: readOnReader(isNodeStored),
       getMessageCount: readOnReader(getMessageCount),
+      getUserMessageKinds: readOnReader(getUserMessageKinds),
       getTranscriptByteFloor: readOnReader(getTranscriptByteFloor),
       getSubagentCount: readOnReader(getSubagentCount),
       getRunCount: readOnReader(getRunCount),
