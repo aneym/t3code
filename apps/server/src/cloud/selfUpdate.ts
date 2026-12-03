@@ -254,7 +254,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
                       }),
                     );
                   }
-                  const preflight = decodeServicePreflightResult(parsed);
+                  const preflight = decodeServicePreflightResult(parsed, SERVICE_LAUNCHER_PROTOCOL);
                   if (preflight === undefined || preflight.version !== targetVersion) {
                     return Effect.fail(
                       new PinnedRuntimeInstallError({
