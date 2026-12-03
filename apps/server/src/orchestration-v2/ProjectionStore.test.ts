@@ -6699,4 +6699,168 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
     }),
   );
+
+  it.effect(
+    "projects latestRunCancellationReason and restartRecoveryPending on shells and selects double-restarted runs for recovery",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const now = DateTime.makeUnsafe("2026-10-10T10:00:00.000Z");
+        const nowIso = DateTime.formatIso(now);
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
+        const serverRestartThreadId = ThreadId.make("thread:restart-projection");
+        const userInterruptThreadId = ThreadId.make("thread:user-interrupt-projection");
+        const serverRestartRunId = RunId.make("run:restart-projection:1");
+        const userInterruptRunId = RunId.make("run:user-interrupt-projection:1");
+
+        for (const [tid, title] of [
+          [serverRestartThreadId, "Restart projection"],
+          [userInterruptThreadId, "User interrupt projection"],
+        ] as const) {
+          yield* store.apply({
+            id: EventId.make(`event:${tid}:created`),
+            type: "thread.created",
+            threadId: tid,
+            occurredAt: now,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: tid,
+              projectId: ProjectId.make("project:restart-projection"),
+              title,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: tid },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+        }
+
+        yield* store.apply({
+          id: EventId.make("event:restart-projection:run"),
+          type: "run.created",
+          threadId: serverRestartThreadId,
+          runId: serverRestartRunId,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: serverRestartRunId,
+            threadId: serverRestartThreadId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("message:restart-projection:1"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "cancelled",
+            cancellationReason: "server_restart",
+            requestedAt: now,
+            startedAt: null,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        yield* store.apply({
+          id: EventId.make("event:user-interrupt-projection:run"),
+          type: "run.created",
+          threadId: userInterruptThreadId,
+          runId: userInterruptRunId,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: userInterruptRunId,
+            threadId: userInterruptThreadId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("message:user-interrupt-projection:1"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "cancelled",
+            cancellationReason: "user_interrupt",
+            requestedAt: now,
+            startedAt: null,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        // Before outbox effect: latestRunCancellationReason is set, restartRecoveryPending is false.
+        const beforeShell = yield* store.getThreadShell(serverRestartThreadId);
+        assert.equal(beforeShell?.latestRunCancellationReason, "server_restart");
+        assert.equal(beforeShell?.restartRecoveryPending, false);
+        const userShell = yield* store.getThreadShell(userInterruptThreadId);
+        assert.equal(userShell?.latestRunCancellationReason, "user_interrupt");
+        assert.equal(userShell?.restartRecoveryPending, false);
+
+        // Runtime recovery selects the unstarted server_restart thread, NOT the user_interrupt thread.
+        const recoveryIds = yield* store.getRecoveryThreadIds("runtime");
+        assert.include(recoveryIds, serverRestartThreadId);
+        assert.notInclude(recoveryIds, userInterruptThreadId);
+
+        // Enqueue a pending provider-runtime.continue effect -> restartRecoveryPending becomes true
+        // on both getThreadShell and getShellSnapshot.
+        yield* sql`
+          INSERT INTO orchestration_v2_effect_outbox (
+            effect_id,
+            command_id,
+            thread_id,
+            effect_type,
+            payload_json,
+            status,
+            attempt_count,
+            available_at,
+            created_at,
+            updated_at
+          ) VALUES (
+            ${`effect:restart-continuation:${serverRestartRunId}`},
+            ${"command:restart-projection:1"},
+            ${serverRestartThreadId},
+            ${"provider-runtime.continue"},
+            ${JSON.stringify({ type: "provider-runtime.continue", sourceRunId: serverRestartRunId })},
+            ${"pending"},
+            0,
+            ${nowIso},
+            ${nowIso},
+            ${nowIso}
+          )
+        `;
+
+        const pendingShell = yield* store.getThreadShell(serverRestartThreadId);
+        assert.equal(pendingShell?.restartRecoveryPending, true);
+        assert.equal(pendingShell?.latestRunCancellationReason, "server_restart");
+        const snapshot = yield* store.getShellSnapshot();
+        const snapThread = snapshot.threads.find((thread) => thread.id === serverRestartThreadId);
+        assert.equal(snapThread?.restartRecoveryPending, true);
+        assert.equal(snapThread?.latestRunCancellationReason, "server_restart");
+
+        // Completing the outbox effect flips restartRecoveryPending back to false.
+        yield* sql`
+          UPDATE orchestration_v2_effect_outbox
+          SET status = 'succeeded'
+          WHERE effect_id = ${`effect:restart-continuation:${serverRestartRunId}`}
+        `;
+        const settledShell = yield* store.getThreadShell(serverRestartThreadId);
+        assert.equal(settledShell?.restartRecoveryPending, false);
+      }),
+  );
 });

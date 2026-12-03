@@ -628,8 +628,10 @@ export const OrchestrationV2RestartCancelledBackgroundWork = Schema.Struct({
   kind: Schema.Literals(["subagent", "shell", "monitor", "task"]),
   label: TrimmedNonEmptyString,
   id: Schema.optional(TrimmedNonEmptyString),
-  /** The agent waited on this work, so its restart note wakes the agent. */
-  awaited: Schema.optional(Schema.Literal(true)),
+  /** Whether the agent awaits this work (false for explicit daemons/unawaited tasks). */
+  awaited: Schema.optional(Schema.Boolean),
+  /** Explicit daemon/persistent process that should not wake idle threads on restart. */
+  isDaemon: Schema.optional(Schema.Boolean),
   rearm: Schema.optional(TrimmedNonEmptyString),
 });
 export type OrchestrationV2RestartCancelledBackgroundWork =
@@ -664,6 +666,13 @@ export type OrchestrationV2ThreadLaunchWorkspaceStrategy =
 
 export const ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE = "workspace_preparation_failed";
 
+export const OrchestrationV2RunCancellationReason = Schema.Literals([
+  "server_restart",
+  "user_interrupt",
+  "error",
+]);
+export type OrchestrationV2RunCancellationReason = typeof OrchestrationV2RunCancellationReason.Type;
+
 export const OrchestrationV2Run = Schema.Struct({
   id: RunId,
   threadId: ThreadId,
@@ -675,6 +684,7 @@ export const OrchestrationV2Run = Schema.Struct({
   rootNodeId: Schema.NullOr(NodeId),
   activeAttemptId: Schema.NullOr(RunAttemptId),
   status: OrchestrationV2RunStatus,
+  cancellationReason: Schema.optional(OrchestrationV2RunCancellationReason),
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   ...QueueHoldState.fields,
   retainBlockedCompletionHolds: Schema.optional(Schema.Boolean),
@@ -982,11 +992,10 @@ const PendingBackgroundTaskFields = {
   description: Schema.optional(TrimmedNonEmptyString),
   /** The subagent task that started this work and waits on it. */
   parentTaskId: Schema.optional(TrimmedNonEmptyString),
-  /**
-   * The agent declared it resumes when this work ends, so the thread holds like it does for a
-   * subagent. Only the agent knows whether a command is a wait or a dev server it left running.
-   */
-  awaited: Schema.optional(Schema.Literal(true)),
+  /** Whether the agent awaits this work (false for explicit daemons/unawaited tasks). */
+  awaited: Schema.optional(Schema.Boolean),
+  /** Explicit daemon/persistent process that should not wake idle threads on restart. */
+  isDaemon: Schema.optional(Schema.Boolean),
 };
 
 export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
@@ -1003,10 +1012,12 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
     Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("background_task") }),
   ],
   (kind) => Schema.Struct({ ...PendingBackgroundTaskFields, kind }),
-  ({ taskId, description, parentTaskId }) => ({
+  ({ taskId, description, parentTaskId, awaited, isDaemon }) => ({
     taskId,
     ...(description === undefined ? {} : { description }),
     ...(parentTaskId === undefined ? {} : { parentTaskId }),
+    ...(awaited === undefined ? {} : { awaited }),
+    ...(isDaemon === undefined ? {} : { isDaemon }),
     kind: "background_task",
   }),
 );
@@ -1642,6 +1653,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     exitCode: Schema.optional(Schema.Int),
     /** Set when the command is a monitor, so background work lists it as a monitor. */
     monitor: Schema.optional(Schema.Boolean),
+    awaited: Schema.optional(Schema.Boolean),
+    isDaemon: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -2062,6 +2075,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunCompletedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStopRequested: Schema.optional(Schema.Boolean),
+  latestRunCancellationReason: Schema.optional(Schema.NullOr(OrchestrationV2RunCancellationReason)),
+  restartRecoveryPending: Schema.optional(Schema.Boolean),
   activeRunId: Schema.NullOr(RunId),
   activityRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   activityRunStatus: Schema.optional(
@@ -2474,6 +2489,8 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     exitCode: Schema.optional(Schema.Int),
     /** Set when the command is a monitor, so background work lists it as a monitor. */
     monitor: Schema.optional(Schema.Boolean),
+    awaited: Schema.optional(Schema.Boolean),
+    isDaemon: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,

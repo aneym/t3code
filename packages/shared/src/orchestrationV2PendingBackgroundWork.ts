@@ -87,10 +87,13 @@ export function deriveBlockedOnThreadWait(input: {
 }
 
 export function backgroundWorkHoldsCompletion(
-  tasks: ReadonlyArray<Pick<PendingBackgroundWorkTask, "kind" | "awaited">>,
+  tasks: ReadonlyArray<Pick<PendingBackgroundWorkTask, "kind" | "awaited" | "isDaemon">>,
 ): boolean {
   return tasks.some(
-    (task) => task.awaited === true || backgroundWorkKindHoldsCompletion(task.kind),
+    (task) =>
+      task.awaited !== false &&
+      task.isDaemon !== true &&
+      (task.awaited === true || backgroundWorkKindHoldsCompletion(task.kind)),
   );
 }
 

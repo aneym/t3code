@@ -311,7 +311,13 @@ export const make = Effect.gen(function* () {
           runId: run.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+          payload: {
+            ...run,
+            status: "cancelled",
+            cancellationReason: "server_restart",
+            queuePosition: null,
+            completedAt: now,
+          },
         });
         for (const attempt of projection.attempts.filter(
           (candidate) =>
@@ -570,11 +576,14 @@ export const make = Effect.gen(function* () {
         });
       }
       const continuationRun =
-        handoff === undefined && continueAfterRestart && trigger === "startup"
-          ? (restartContinuationRun({
-              ...projection,
-              providerSessions: sessionsLiveAtStart(projection, stoppedThisPass),
-            }) ?? unacceptedRestartRun(projection))
+        handoff === undefined && continueAfterRestart
+          ? (restartContinuationRun(
+              {
+                ...projection,
+                providerSessions: sessionsLiveAtStart(projection, stoppedThisPass),
+              },
+              { allowStoppedSession: trigger === "shutdown" },
+            ) ?? unacceptedRestartRun(projection))
           : undefined;
       const effects: Array<EffectOutboxModel.PendingOrchestrationEffectV2> = continuationRun
         ? [
@@ -590,7 +599,7 @@ export const make = Effect.gen(function* () {
         (candidate) => candidate.status !== "stopped" && candidate.status !== "error",
       ).length;
       let retiredEffects: number;
-      if (events.length === 0) {
+      if (events.length === 0 && effects.length === 0) {
         const retiredEffectIds = yield* outbox
           .cancelUnsettled({
             threadId: projection.thread.id,

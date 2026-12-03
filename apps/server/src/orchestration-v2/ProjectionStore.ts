@@ -37,6 +37,7 @@ import type {
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
+  OrchestrationV2RunCancellationReason,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShellSnapshot,
   OrchestrationV2ShellThreadStatus,
@@ -933,6 +934,8 @@ type ShellThreadRow = {
   readonly latest_run_started_at: string | null;
   readonly latest_run_completed_at: string | null;
   readonly latest_run_stop_requested: number;
+  readonly latest_run_cancellation_reason: string | null;
+  readonly restart_recovery_pending: number;
   readonly active_run_id: string | null;
   readonly active_run_status: string | null;
   readonly activity_run_status: string | null;
@@ -1497,6 +1500,8 @@ export function threadShellFromProjection(
       projection.turnItems.some(
         (item) => item.runId === latestRun.id && item.type === "run_interrupt_request",
       ),
+    latestRunCancellationReason: latestRun?.cancellationReason ?? null,
+    restartRecoveryPending: false,
     activeRunId: activeRun?.id ?? null,
     blockedOnThreadWait: deriveBlockedOnThreadWait({ activeRun, turnItems: projection.turnItems }),
     activityRunStatus: activityRun?.status ?? null,
@@ -1619,6 +1624,8 @@ type ShellThreadState = {
   readonly latestRunStartedAt: DateTime.Utc | null;
   readonly latestRunCompletedAt: DateTime.Utc | null;
   readonly latestRunStopRequested: boolean;
+  readonly latestRunCancellationReason: OrchestrationV2RunCancellationReason | null;
+  readonly restartRecoveryPending: boolean;
   readonly activeRunId: RunId | null;
   readonly blockedOnThreadWait: boolean;
   readonly activityRunStatus: ShellActivityRunStatus | null;
@@ -1640,6 +1647,19 @@ type ShellThreadState = {
   readonly runOrdinalById: ReadonlyMap<RunId, number>;
   readonly itemCountByRunId: ReadonlyMap<RunId, number>;
 };
+
+function runCancellationReasonFromStored(
+  reason: string | null,
+): OrchestrationV2RunCancellationReason | null {
+  switch (reason) {
+    case "server_restart":
+    case "user_interrupt":
+    case "error":
+      return reason;
+    default:
+      return null;
+  }
+}
 
 function shellStatusFromStoredRunStatus(status: string | null): OrchestrationV2ShellThreadStatus {
   switch (status) {
@@ -1784,6 +1804,8 @@ function shellFromState(input: {
     latestRunStartedAt: input.state.latestRunStartedAt,
     latestRunCompletedAt: input.state.latestRunCompletedAt,
     latestRunStopRequested: input.state.latestRunStopRequested,
+    latestRunCancellationReason: input.state.latestRunCancellationReason,
+    restartRecoveryPending: input.state.restartRecoveryPending,
     activeRunId: input.state.activeRunId,
     blockedOnThreadWait: input.state.blockedOnThreadWait,
     activityRunStatus: input.state.activityRunStatus,
@@ -3992,6 +4014,37 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 UNION
                 SELECT thread_id FROM orchestration_v2_effect_outbox
                 WHERE status IN ('pending', 'running')
+                UNION
+                SELECT r.thread_id FROM orchestration_v2_projection_runs AS r
+                JOIN orchestration_v2_projection_threads AS t ON t.thread_id = r.thread_id
+                WHERE r.status = 'cancelled'
+                  AND t.archived_at IS NULL
+                  AND t.deleted_at IS NULL
+                  AND CASE WHEN json_valid(t.payload_json)
+                    THEN json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
+                    ELSE 1 END
+                  AND CASE WHEN json_valid(r.payload_json)
+                    THEN json_extract(r.payload_json, '$.cancellationReason') = 'server_restart'
+                      AND json_type(r.payload_json, '$.startedAt') = 'null'
+                      AND json_type(r.payload_json, '$.restartDeclined') IS NULL
+                    ELSE 0 END
+                  AND r.run_id = (
+                    SELECT latest.run_id FROM orchestration_v2_projection_runs AS latest
+                    WHERE latest.thread_id = r.thread_id
+                      AND latest.status != 'queued'
+                    ORDER BY latest.ordinal DESC LIMIT 1
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs AS cont
+                    WHERE cont.thread_id = r.thread_id
+                      AND json_extract(cont.payload_json, '$.restartContinuationOfRunId') = r.run_id
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_turn_items AS item
+                    WHERE item.thread_id = r.thread_id
+                      AND item.run_id = r.run_id
+                      AND item.type = 'run_interrupt_request'
+                  )
               `;
           }
         })();
@@ -4444,6 +4497,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                         WHERE run.thread_id = ${threadId}
                           AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
                       )
+                      OR (
+                        provider_thread.thread_id = ${threadId}
+                        AND CASE WHEN json_valid(provider_thread.payload_json)
+                          THEN json_array_length(provider_thread.payload_json, '$.pendingBackgroundTasks') > 0
+                          ELSE 0 END
+                      )
+                      OR provider_thread.provider_thread_id IN (
+                        SELECT item.provider_thread_id
+                        FROM orchestration_v2_projection_turn_items AS item
+                        WHERE item.thread_id = ${threadId}
+                          AND item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+                          AND item.status IN ('pending', 'running', 'waiting')
+                      )
                     )
                   )
                 )
@@ -4547,35 +4613,49 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ORDER BY message.created_at ASC, message.message_id ASC
             `,
             sql<PayloadRow>`
-              SELECT item.payload_json FROM orchestration_v2_projection_turn_items AS item
-              WHERE item.thread_id = ${threadId}
-                AND item.status IN ('pending', 'running', 'waiting')
-                AND (
-                  item.run_id IN (
-                    SELECT run_id FROM orchestration_v2_projection_runs
-                    WHERE thread_id = ${threadId}
-                      AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-                  )
-                  OR item.type IN ('command_execution', 'dynamic_tool', 'subagent')
-                  OR (
-                    item.type = 'user_input_request'
-                    AND json_extract(item.payload_json, '$.requestId') IN (
-                      SELECT runtime_request_id FROM orchestration_v2_projection_runtime_requests
-                      WHERE thread_id = ${threadId} AND status = 'pending' AND kind = 'user_input'
-                    )
-                  )
-                  OR (
-                    item.run_id IS NULL
-                    AND item.node_id IN (
-                      SELECT node_id FROM orchestration_v2_projection_nodes
+              SELECT payload_json
+              FROM (
+                SELECT item.payload_json, item.ordinal, item.turn_item_id
+                FROM orchestration_v2_projection_turn_items AS item
+                WHERE item.thread_id = ${threadId}
+                  AND item.status IN ('pending', 'running', 'waiting')
+                  AND (
+                    item.run_id IN (
+                      SELECT run_id FROM orchestration_v2_projection_runs
                       WHERE thread_id = ${threadId}
-                        AND run_id IS NULL
-                        AND kind = 'root_turn'
-                        AND status IN ('pending', 'running', 'waiting')
+                        AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                    )
+                    OR item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+                    OR (
+                      item.type = 'user_input_request'
+                      AND json_extract(item.payload_json, '$.requestId') IN (
+                        SELECT runtime_request_id FROM orchestration_v2_projection_runtime_requests
+                        WHERE thread_id = ${threadId} AND status = 'pending' AND kind = 'user_input'
+                      )
+                    )
+                    OR (
+                      item.run_id IS NULL
+                      AND item.node_id IN (
+                        SELECT node_id FROM orchestration_v2_projection_nodes
+                        WHERE thread_id = ${threadId}
+                          AND run_id IS NULL
+                          AND kind = 'root_turn'
+                          AND status IN ('pending', 'running', 'waiting')
+                      )
                     )
                   )
-                )
-              ORDER BY item.ordinal ASC, item.turn_item_id ASC
+                UNION
+                SELECT item.payload_json, item.ordinal, item.turn_item_id
+                FROM orchestration_v2_projection_turn_items AS item
+                WHERE item.thread_id = ${threadId}
+                  AND item.type = 'run_interrupt_request'
+                  AND item.run_id IN (
+                    SELECT latest.run_id FROM orchestration_v2_projection_runs AS latest
+                    WHERE latest.thread_id = ${threadId}
+                    ORDER BY latest.ordinal DESC LIMIT 4
+                  )
+              )
+              ORDER BY ordinal ASC, turn_item_id ASC
             `,
           ]);
           const [
@@ -5789,6 +5869,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE stop_request.thread_id = t.thread_id AND stop_request.run_id = presented.run_id
                   AND stop_request.type = 'run_interrupt_request'
               ) AS latest_run_stop_requested,
+              json_extract(presented.payload_json, '$.cancellationReason') AS latest_run_cancellation_reason,
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_effect_outbox eff
+                WHERE eff.thread_id = t.thread_id
+                  AND eff.status IN ('pending', 'running')
+                  AND eff.effect_type IN (
+                    'provider-runtime.continue',
+                    'provider-runtime.restart-handoff',
+                    'provider-runtime.restart-reapproval'
+                  )
+              ) AS restart_recovery_pending,
               active.run_id AS active_run_id,
               active.status AS active_run_status,
               (
@@ -6399,6 +6490,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ? null
             : DateTime.makeUnsafe(row.latest_run_completed_at);
         let latestRunStopRequested = row.latest_run_stop_requested === 1;
+        let latestRunCancellationReason = runCancellationReasonFromStored(
+          row.latest_run_cancellation_reason,
+        );
         if (row.blocking_run_id !== null && row.blocking_failure_payload_json !== null) {
           const blockingFailure = yield* decodeTurnItemPayload(
             row.blocking_failure_payload_json,
@@ -6412,6 +6506,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             terminalFailureItem = blockingFailure;
             latestRunId = RunId.make(row.blocking_run_id);
             latestRunStopRequested = row.blocking_run_stop_requested === 1;
+            latestRunCancellationReason = null;
             latestRunStatus = "failed";
             latestRunRequestedAt =
               row.blocking_run_requested_at === null
@@ -6452,6 +6547,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           latestRunStartedAt,
           latestRunCompletedAt,
           latestRunStopRequested,
+          latestRunCancellationReason,
+          restartRecoveryPending: row.restart_recovery_pending === 1,
           activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
           blockedOnThreadWait: deriveBlockedOnThreadWait({
             activeRun:

@@ -18,5 +18,10 @@ export function preserveRunRecordedFields(
     current.restartCancelledBackgroundWork !== undefined
       ? { restartCancelledBackgroundWork: current.restartCancelledBackgroundWork }
       : {}),
+    ...(next.cancellationReason === undefined &&
+    current.cancellationReason !== undefined &&
+    (next.status === "cancelled" || next.status === "interrupted")
+      ? { cancellationReason: current.cancellationReason }
+      : {}),
   };
 }

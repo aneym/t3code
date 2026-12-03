@@ -120,6 +120,7 @@ export function restartContinuationRun(
     | "runtimeRequests"
     | "turnItems"
   >,
+  options?: { readonly allowStoppedSession?: boolean },
 ): OrchestrationV2Run | undefined {
   const run = projection.runs.reduce<OrchestrationV2Run | undefined>(
     (latest, candidate) =>
@@ -158,11 +159,14 @@ export function restartContinuationRun(
     (candidate) => candidate.id === providerThread.providerSessionId,
   );
   // Adapters remain ready during turns; only stopped or failed sessions rule out liveness.
+  // During graceful shutdown, providerSessions.shutdown stops sessions right before reconcile("shutdown").
   if (
     session === undefined ||
     session.providerInstanceId !== run.providerInstanceId ||
     session.driver !== providerThread.driver ||
-    (!preparedContinuation && (session.status === "stopped" || session.status === "error"))
+    (!preparedContinuation &&
+      (session.status === "error" ||
+        (session.status === "stopped" && options?.allowStoppedSession !== true)))
   )
     return;
   if (settled) return hasOpenAwaitedWork(projection, providerThread) ? run : undefined;
@@ -186,13 +190,28 @@ export function unacceptedRestartRun(
   >,
 ): OrchestrationV2Run | undefined {
   const run = projection.runs.findLast(
-    (candidate) => candidate.status === "starting" || candidate.status === "running",
+    (candidate) =>
+      candidate.status === "preparing" ||
+      candidate.status === "starting" ||
+      candidate.status === "running" ||
+      (candidate.status === "cancelled" &&
+        candidate.cancellationReason === "server_restart" &&
+        candidate.startedAt === null &&
+        candidate.restartDeclined === undefined),
   );
   if (
     run !== undefined &&
     projection.thread.providerInstanceId === run.providerInstanceId &&
-    !projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId) &&
-    !restartContinuationBlocked(projection, run, false)
+    !projection.runs.some((candidate) => candidate.restartContinuationOfRunId === run.id) &&
+    !projection.turnItems.some(
+      (item) => item.runId === run.id && item.type === "run_interrupt_request",
+    ) &&
+    !(
+      run.activeAttemptId !== null &&
+      projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId)
+    ) &&
+    !restartContinuationBlocked(projection, run, false) &&
+    !restartSourceSuperseded(projection.runs, run)
   )
     return run;
   return undefined;
@@ -340,8 +359,9 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     );
     const noteText =
       note.work.length === 0 ? undefined : restartCancelledBackgroundWorkNote(note.work);
-    const replayUnacceptedPrompt = !projection.providerTurns.some(
-      (turn) => turn.runAttemptId === source.activeAttemptId,
+    const replayUnacceptedPrompt = !(
+      source.activeAttemptId !== null &&
+      projection.providerTurns.some((turn) => turn.runAttemptId === source.activeAttemptId)
     );
     const text =
       replayUnacceptedPrompt && sourceMessage !== undefined

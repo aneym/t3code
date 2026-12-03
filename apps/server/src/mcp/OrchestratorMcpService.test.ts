@@ -2952,4 +2952,95 @@ describe("OrchestratorMcpService thread stop", () => {
       }),
     ),
   );
+
+  it.effect(
+    "t3_thread_read exposes restartRecoveryPending, latestRunCancellationReason, and run cancellationReason",
+    () =>
+      Effect.gen(function* () {
+        const targetId = ThreadId.make("thread:mcp-restart-fields");
+        const runId = RunId.make("run:mcp-restart-fields:1");
+        const now = DateTime.makeUnsafe("2026-10-10T10:00:00.000Z");
+        const shell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(targetId, {
+            activeRunId: null,
+          }),
+          latestRunCancellationReason: "server_restart",
+          restartRecoveryPending: true,
+        };
+        const projection = {
+          ...idleThreadProjection(shell),
+          runs: [
+            {
+              id: runId,
+              threadId: targetId,
+              ordinal: 1,
+              providerInstanceId: shell.providerInstanceId,
+              modelSelection: shell.modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make("message:mcp-restart-fields:1"),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "cancelled" as const,
+              cancellationReason: "server_restart" as const,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const client: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:mcp-restart-fields"),
+          requestNamespace: "client:mcp-restart-fields",
+          thread: undefined,
+          client: {
+            sessionId: "mcp-restart-fields",
+            label: "Codex",
+            access: "full-access",
+          },
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const result = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.flatMap((mcp) => mcp.readThread(client, { threadId: targetId })),
+          Effect.provide(
+            layerOrchestratorService.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  NodeServices.layer,
+                  Layer.mock(ThreadManagementService.ThreadManagementService)({
+                    getThreadShell: () => Effect.succeed(shell),
+                    getThreadRecords: () => Effect.succeed(projection),
+                    getProjectThreadRecords: () => Effect.succeed(projection),
+                    getTimelinePage: () =>
+                      Effect.succeed({
+                        items: [],
+                        totalItems: 0,
+                        totalVisibleItems: 0,
+                        hasMore: false,
+                        nextAfterPosition: null,
+                      }),
+                  }),
+                  ServerSettings.layerTest(),
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({
+                    getProviders: Effect.succeed([]),
+                  }),
+                  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                    list: () => Effect.succeed([]),
+                  }),
+                  Layer.mock(ProjectService.ProjectService)({}),
+                  Layer.mock(SecretRequests.SecretRequests)({}),
+                  Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                  Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.equal(result.thread.restartRecoveryPending, true);
+        assert.equal(result.thread.latestRunCancellationReason, "server_restart");
+        assert.equal(result.recentRuns[0]?.cancellationReason, "server_restart");
+      }),
+  );
 });

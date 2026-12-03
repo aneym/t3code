@@ -113,13 +113,58 @@ it("names a lost subagent by the id the agent resumes it with", () => {
     parentTaskId: "a".repeat(400),
   }).label;
   assert.lengthOf(longId, 160);
-  assert.isFalse(isAwaitedWork(cancelledRosterTaskWork({ kind: "command", taskId: "shell-2" })));
+  assert.isTrue(isAwaitedWork(cancelledRosterTaskWork({ kind: "command", taskId: "shell-2" })));
+  assert.isFalse(
+    isAwaitedWork(cancelledRosterTaskWork({ kind: "command", taskId: "dev", isDaemon: true })),
+  );
+  assert.isFalse(
+    isAwaitedWork(cancelledRosterTaskWork({ kind: "command", taskId: "bg", awaited: false })),
+  );
   assert.isTrue(
     isAwaitedWork(cancelledRosterTaskWork({ kind: "command", taskId: "tests", awaited: true })),
   );
-  assert.isFalse(isAwaitedWork(cancelledRosterTaskWork({ kind: "monitor", taskId: "watchdog" })));
+  assert.isTrue(isAwaitedWork(cancelledRosterTaskWork({ kind: "monitor", taskId: "watchdog" })));
+  assert.isFalse(
+    isAwaitedWork(
+      cancelledRosterTaskWork({ kind: "monitor", taskId: "daemon-watch", isDaemon: true }),
+    ),
+  );
+  assert.isFalse(
+    isAwaitedWork(
+      cancelledRosterTaskWork({ kind: "monitor", taskId: "unawaited-watch", awaited: false }),
+    ),
+  );
   assert.isTrue(
     isAwaitedWork(cancelledRosterTaskWork({ kind: "monitor", taskId: "ci", awaited: true })),
+  );
+  assert.isTrue(
+    isAwaitedWork(
+      cancelledTurnItemWork({
+        id: "item-shell-non-daemon",
+        type: "command_execution",
+        input: "sleep 120",
+      } as never)!,
+    ),
+  );
+  assert.isFalse(
+    isAwaitedWork(
+      cancelledTurnItemWork({
+        id: "item-shell-daemon",
+        type: "command_execution",
+        input: "vp run dev",
+        isDaemon: true,
+      } as never)!,
+    ),
+  );
+  assert.isFalse(
+    isAwaitedWork(
+      cancelledTurnItemWork({
+        id: "item-shell-unawaited",
+        type: "command_execution",
+        input: "vp run dev",
+        awaited: false,
+      } as never)!,
+    ),
   );
   assert.equal(
     cancelledTurnItemWork({

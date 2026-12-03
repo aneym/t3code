@@ -34,6 +34,7 @@ import { ThreadTitleRegeneration } from "./threadTitle.ts";
 import {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
+  OrchestrationV2RunCancellationReason,
   OrchestrationV2RunStatus,
   ThreadOrganizeRefusalReason,
 } from "./orchestrationV2.ts";
@@ -360,6 +361,8 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   creationSource: OrchestrationV2CreationSource,
   status: OrchestratorMcpThreadStatus,
   latestRunId: Schema.NullOr(RunId),
+  latestRunCancellationReason: Schema.optional(Schema.NullOr(OrchestrationV2RunCancellationReason)),
+  restartRecoveryPending: Schema.optional(Schema.Boolean),
   activeRunId: Schema.NullOr(RunId),
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
@@ -384,6 +387,7 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   runId: RunId,
   ordinal: PositiveInt,
   status: OrchestrationV2RunStatus,
+  cancellationReason: Schema.optional(Schema.NullOr(OrchestrationV2RunCancellationReason)),
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
   requestedAt: IsoDateTime,

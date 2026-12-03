@@ -705,6 +705,9 @@ function threadDetail(
     creationSource: projection.thread.creationSource,
     status: active?.status ?? latest?.status ?? "idle",
     latestRunId: latest?.id ?? null,
+    latestRunCancellationReason:
+      latest?.cancellationReason ?? shell.latestRunCancellationReason ?? null,
+    restartRecoveryPending: shell.restartRecoveryPending === true,
     activeRunId: active?.id ?? null,
     providerInstanceId: projection.thread.modelSelection.instanceId,
     model: projection.thread.modelSelection.model,
@@ -744,6 +747,7 @@ function threadRun(run: OrchestrationV2Run): OrchestratorMcpThreadRun {
     runId: run.id,
     ordinal: run.ordinal,
     status: run.status,
+    ...(run.cancellationReason === undefined ? {} : { cancellationReason: run.cancellationReason }),
     providerInstanceId: run.modelSelection.instanceId,
     model: run.modelSelection.model,
     requestedAt: DateTime.formatIso(run.requestedAt),

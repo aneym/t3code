@@ -51,16 +51,26 @@ export function cancelledTurnItemWork(
         kind: item.monitor === true ? "monitor" : "shell",
         label: compactLabel(item.input) ?? compactLabel(item.title) ?? "background command",
         id: item.id,
+        ...(item.awaited === undefined ? {} : { awaited: item.awaited }),
+        ...(item.isDaemon === undefined ? {} : { isDaemon: item.isDaemon }),
       };
     case "dynamic_tool": {
-      const monitor =
-        item.input !== null &&
-        typeof item.input === "object" &&
-        Reflect.get(item.input, "persistent") === true;
+      const inputObj =
+        item.input !== null && typeof item.input === "object" ? item.input : undefined;
+      const monitor = inputObj !== undefined && Reflect.get(inputObj, "persistent") === true;
+      const isDaemon =
+        inputObj !== undefined &&
+        (Reflect.get(inputObj, "isDaemon") === true || Reflect.get(inputObj, "IsDaemon") === true);
+      const awaited =
+        inputObj !== undefined && typeof Reflect.get(inputObj, "awaited") === "boolean"
+          ? (Reflect.get(inputObj, "awaited") as boolean)
+          : undefined;
       return {
         kind: monitor ? "monitor" : "task",
         label: compactLabel(item.title) ?? compactLabel(item.toolName) ?? "background tool",
         id: item.id,
+        ...(awaited === undefined ? {} : { awaited }),
+        ...(isDaemon ? { isDaemon: true } : {}),
       };
     }
     default:
@@ -112,7 +122,8 @@ export function cancelledRosterTaskWork(task: OrchestrationV2PendingBackgroundTa
         description === undefined ? task.taskId : `${description} (id ${task.taskId})`,
       ) ?? "background task",
     id: task.taskId,
-    ...(task.awaited === true ? { awaited: true as const } : {}),
+    ...(task.awaited === undefined ? {} : { awaited: task.awaited }),
+    ...(task.isDaemon === undefined ? {} : { isDaemon: task.isDaemon }),
   };
 }
 
@@ -155,12 +166,11 @@ export function isRestartNoteSource(
 }
 
 /**
- * Matches the Working-section hold: a shell or monitor wakes it only when the agent said it
- * waits on it. Most are dev servers and their watchdogs, so their note waits for the next
- * user message.
+ * Non-daemon background work (including background shells and monitors) owes a restart
+ * note and wakeup unless explicitly marked unawaited or daemon.
  */
-export function isAwaitedWork(work: Pick<Work, "kind" | "awaited">): boolean {
-  return work.awaited === true || (work.kind !== "shell" && work.kind !== "monitor");
+export function isAwaitedWork(work: Pick<Work, "kind" | "awaited" | "isDaemon">): boolean {
+  return work.awaited !== false && work.isDaemon !== true;
 }
 
 export function runOutcome(
@@ -181,9 +191,14 @@ export function neverStarted(
 
 /** Restart-cancelled unstarted runs supersede nothing; user-stopped unstarted runs do. */
 export function cancelledBeforeStart(
-  run: Pick<OrchestrationV2Run, "status" | "startedAt" | "restartContinuationOfRunId">,
+  run: Pick<
+    OrchestrationV2Run,
+    "status" | "startedAt" | "restartContinuationOfRunId" | "cancellationReason"
+  >,
 ): boolean {
-  return run.status === "cancelled" && neverStarted(run);
+  return (
+    run.status === "cancelled" && run.cancellationReason !== "user_interrupt" && neverStarted(run)
+  );
 }
 
 /** The provider never accepted this continuation's prompt, so starting it again repeats nothing. */
@@ -231,9 +246,13 @@ export function continuationStartRetryDelayMs(
 }
 
 export function isRestartContinuationSource(
-  source: Pick<OrchestrationV2Run, "status" | "activeAttemptId" | "restartCancelledBackgroundWork">,
+  source: Pick<
+    OrchestrationV2Run,
+    "status" | "activeAttemptId" | "restartCancelledBackgroundWork" | "cancellationReason"
+  >,
   providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "status">>,
 ): boolean {
+  if (source.cancellationReason === "user_interrupt") return false;
   return isRestartNoteSource(source, providerTurns)
     ? (source.restartCancelledBackgroundWork ?? []).some(isAwaitedWork)
     : source.status === "cancelled";
