@@ -47,6 +47,7 @@ export interface QuotaFallbackChainEntry {
 export interface QuotaFallbackChainConfig {
   readonly chain?: ReadonlyArray<QuotaFallbackChainEntry>;
   readonly laneChain?: ReadonlyArray<QuotaFallbackChainEntry>;
+  readonly chains?: Readonly<Record<string, ReadonlyArray<QuotaFallbackChainEntry>>>;
 }
 
 export interface CodexPoolHealth {
@@ -54,6 +55,7 @@ export interface CodexPoolHealth {
   readonly usableSeatsUnderFiveHourCap?: number;
   readonly fiveHourUsedPct: number | null;
   readonly failRate24h: number | null;
+  readonly fallbackEligible?: boolean;
 }
 
 export interface ClaudePoolHealth {
@@ -89,6 +91,7 @@ export function isQuotaFallbackMessageId(messageId: string | null | undefined): 
 
 export function isCodexPoolHealthy(codex: CodexPoolHealth | undefined): boolean {
   if (codex === undefined) return false;
+  if (codex.fallbackEligible === false) return false;
   const eligibleSeats = codex.usableSeatsUnderFiveHourCap ?? codex.usableSeats;
   if (codex.usableSeats < CODEX_MIN_USABLE_SEATS || eligibleSeats < CODEX_MIN_USABLE_SEATS) {
     return false;
@@ -166,7 +169,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function parseModelSelection(value: unknown): ModelSelection | null {
   const record = asRecord(value);
   if (record === null) return null;
-  const instanceId = record.instanceId;
+  const instanceId = record.instanceId ?? record.providerInstanceId;
   const model = record.model;
   if (typeof instanceId !== "string" || instanceId.trim() === "") return null;
   if (typeof model !== "string" || model.trim() === "") return null;
@@ -195,7 +198,8 @@ function parseChainEntries(value: unknown): ReadonlyArray<QuotaFallbackChainEntr
   for (const raw of value) {
     const record = asRecord(raw);
     if (record === null) continue;
-    const modelSelection = parseModelSelection(record.modelSelection);
+    const modelSelection =
+      parseModelSelection(record.modelSelection) ?? parseModelSelection(record);
     if (modelSelection === null) continue;
     entries.push({
       ...(typeof record.label === "string" ? { label: record.label } : {}),
@@ -206,15 +210,32 @@ function parseChainEntries(value: unknown): ReadonlyArray<QuotaFallbackChainEntr
   return entries;
 }
 
+function parseChainMap(
+  value: unknown,
+): Readonly<Record<string, ReadonlyArray<QuotaFallbackChainEntry>>> | undefined {
+  const record = asRecord(value);
+  if (record === null) return undefined;
+  const parsed: Record<string, ReadonlyArray<QuotaFallbackChainEntry>> = {};
+  for (const [key, rawEntries] of Object.entries(record)) {
+    const entries = parseChainEntries(rawEntries);
+    if (entries !== undefined && entries.length > 0) {
+      parsed[key.trim().toLowerCase()] = entries;
+    }
+  }
+  return Object.keys(parsed).length > 0 ? parsed : undefined;
+}
+
 function parseQuotaFallbackChainConfig(raw: unknown): QuotaFallbackChainConfig | null {
   const record = asRecord(raw);
   if (record === null) return null;
   const chain = parseChainEntries(record.chain);
   const laneChain = parseChainEntries(record.laneChain);
-  if (chain === undefined && laneChain === undefined) return null;
+  const chains = parseChainMap(record.chains);
+  if (chain === undefined && laneChain === undefined && chains === undefined) return null;
   return {
     ...(chain === undefined ? {} : { chain }),
     ...(laneChain === undefined ? {} : { laneChain }),
+    ...(chains === undefined ? {} : { chains }),
   };
 }
 
@@ -276,11 +297,20 @@ function parseCodexPoolHealth(raw: unknown, telemetry?: unknown): CodexPoolHealt
       ? null
       : fiveHourReadings.reduce((sum, value) => sum + value, 0) / fiveHourReadings.length;
 
+  const health = asRecord(root.health);
+  const fallbackEligible =
+    typeof health?.fallback_eligible === "boolean"
+      ? health.fallback_eligible
+      : typeof health?.auth_healthy === "boolean" && !health.auth_healthy
+        ? false
+        : undefined;
+
   return {
     usableSeats,
     usableSeatsUnderFiveHourCap,
     fiveHourUsedPct,
     failRate24h: extractCodexFailRate24h(telemetry),
+    ...(fallbackEligible === undefined ? {} : { fallbackEligible }),
   };
 }
 
@@ -407,6 +437,24 @@ function effortFromSelection(selection: ModelSelection, fallback: "medium" | "hi
     : fallback;
 }
 
+function chainKeyForSelection(
+  selection: ModelSelection,
+  driver: ProviderDriverKind | undefined,
+): string | undefined {
+  const model = selection.model.toLowerCase();
+  if (model.includes("fable")) return "fable";
+  if (model.includes("opus")) return "opus";
+  if (model.includes("neon") || model.includes("hydrogen") || driver === ANTIGRAVITY_DRIVER) {
+    return "neon";
+  }
+  if (model.includes("sol") || driver === CODEX_DRIVER) return "sol";
+  return undefined;
+}
+
+function isOptInOnlyFallbackModel(model: string): boolean {
+  return model.toLowerCase().includes("hydrogen");
+}
+
 export function resolveQuotaFallbackModelSelection(
   settings: ServerSettings,
   projectId: ProjectId,
@@ -416,6 +464,7 @@ export function resolveQuotaFallbackModelSelection(
   const isLaneThread = options?.isLaneThread === true;
   const taskClass = options?.taskClass;
   const poolHealth = options?.poolHealth;
+  const failedDriver = resolveDriver(settings, failedSelection.instanceId);
 
   const configured = settings.fallbackModelSelection;
   if (configured !== null) {
@@ -424,6 +473,7 @@ export function resolveQuotaFallbackModelSelection(
     }
     const driver = resolveDriver(settings, configured.instanceId);
     if (
+      !isOptInOnlyFallbackModel(configured.model) &&
       resolveProjectProviderInstanceEnabled(settings, projectId, configured.instanceId) &&
       isCandidateAllowedForTaskClass(driver, taskClass) &&
       isCandidateHealthy(driver, poolHealth, true)
@@ -432,15 +482,19 @@ export function resolveQuotaFallbackModelSelection(
     }
   }
 
+  const familyKey = chainKeyForSelection(failedSelection, failedDriver);
+  const mappedChain =
+    familyKey !== undefined ? options?.fallbackChain?.chains?.[familyKey] : undefined;
   const chainEntries = isLaneThread
-    ? (options?.fallbackChain?.laneChain ?? options?.fallbackChain?.chain)
-    : (options?.fallbackChain?.chain ?? options?.fallbackChain?.laneChain);
+    ? (options?.fallbackChain?.laneChain ?? options?.fallbackChain?.chain ?? mappedChain)
+    : (options?.fallbackChain?.chain ?? options?.fallbackChain?.laneChain ?? mappedChain);
 
   if (chainEntries !== undefined) {
     const visual = isVisualTaskClass(taskClass);
     for (const entry of chainEntries) {
       if (entry.target === false) continue;
       const candidate = entry.modelSelection;
+      if (isOptInOnlyFallbackModel(candidate.model)) continue;
       if (modelSelectionsEqual(candidate, failedSelection)) continue;
       if (!visual && candidate.instanceId === failedSelection.instanceId) continue;
       if (!resolveProjectProviderInstanceEnabled(settings, projectId, candidate.instanceId)) {
@@ -453,7 +507,6 @@ export function resolveQuotaFallbackModelSelection(
     }
   }
 
-  const failedDriver = resolveDriver(settings, failedSelection.instanceId);
   const isVisual = isVisualTaskClass(taskClass);
 
   if (isVisual) {

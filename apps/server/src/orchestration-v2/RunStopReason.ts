@@ -4,8 +4,10 @@ import {
   type OrchestrationV2RunStopReason,
 } from "@t3tools/contracts";
 
+const NON_QUOTA_TRANSIENT_PATTERN =
+  /runaway[\s_-]*loop[\s_-]*breaker|exhausted your capacity|no capacity available|capacity exhausted/i;
 const QUOTA_ERROR_PATTERN =
-  /quota|resource_exhausted|usage[\s_-]*limit|rate[\s_-]*limit|capacity exhausted|too many requests|429/i;
+  /quota|resource_exhausted|usage[\s_-]*limit|rate[\s_-]*limit|too many requests|429/i;
 const TIMEOUT_ERROR_PATTERN = /timeout|timed?\s*out|deadline exceeded/i;
 const TASK_CANCEL_PATTERN =
   /task[\s_-]*cancel(?:led)?|cancel(?:led)?\s+delegated|delegated\s+task\s+cancel/i;
@@ -16,14 +18,24 @@ const PROVIDER_INTERRUPT_PATTERN = /provider[\s_-]*interrupt/i;
 const ARCHIVE_PATTERN = /archive/i;
 const DELETE_PATTERN = /delete/i;
 
+function isNonQuotaTransientText(text: string | undefined): boolean {
+  return text !== undefined && NON_QUOTA_TRANSIENT_PATTERN.test(text);
+}
+
 export function isQuotaErrorText(text: string | undefined): boolean {
-  return text !== undefined && QUOTA_ERROR_PATTERN.test(text);
+  return text !== undefined && !isNonQuotaTransientText(text) && QUOTA_ERROR_PATTERN.test(text);
 }
 
 function isQuotaFailure(
   failure: Pick<OrchestrationV2ProviderFailure, "class" | "code" | "message"> | undefined,
 ): boolean {
   if (failure === undefined) return false;
+  if (
+    isNonQuotaTransientText(failure.message) ||
+    isNonQuotaTransientText(failure.code ?? undefined)
+  ) {
+    return false;
+  }
   return (
     failure.class === "usage_limit" ||
     isQuotaErrorText(failure.message) ||

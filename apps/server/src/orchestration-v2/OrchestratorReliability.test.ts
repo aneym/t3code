@@ -78,6 +78,25 @@ describe("RunStopReason", () => {
     assert.isTrue(isQuotaErrorText("RESOURCE_EXHAUSTED: quota exceeded"));
     assert.isTrue(isQuotaErrorText("HTTP 429 rate limit exceeded"));
     assert.isFalse(isQuotaErrorText("Connection reset by peer"));
+    assert.isFalse(isQuotaErrorText("HTTP 429 Runaway loop breaker triggered"));
+    assert.isFalse(isQuotaErrorText("You have exhausted your capacity on this model"));
+    assert.isFalse(isQuotaErrorText("MODEL_CAPACITY_EXHAUSTED: capacity exhausted"));
+    assert.equal(
+      classifyFailureStopReason({
+        class: "usage_limit",
+        code: "429",
+        message: "Runaway loop breaker triggered",
+      }),
+      "provider_error",
+    );
+    assert.equal(
+      classifyFailureStopReason({
+        class: "provider_error",
+        code: "429",
+        message: "You have exhausted your capacity on this model",
+      }),
+      "provider_error",
+    );
     assert.equal(
       classifyFailureStopReason({ class: "usage_limit", code: null, message: "Quota exhausted" }),
       "quota_exceeded",
@@ -467,6 +486,63 @@ describe("QuotaFallback", () => {
       assert.equal(loaded.poolHealth.codex?.usableSeats, 0);
       assert.equal(loaded.poolHealth.claude?.usableSeats, 2);
       assert.equal(loaded.poolHealth.gemini?.usableNow, true);
+
+      yield* fs.writeFileString(
+        path.join(stateDir, "model-fallback-chain.json"),
+        JSON.stringify({
+          schema: "model-fallback-chain/1",
+          chains: {
+            neon: [
+              {
+                providerInstanceId: agyInstanceId,
+                model: "gemini-4-neon",
+                options: [{ id: "thought_level", value: "medium" }],
+              },
+              {
+                providerInstanceId: codexInstanceId,
+                model: "sol-latest",
+                options: [{ id: "reasoningEffort", value: "high" }],
+              },
+              {
+                providerInstanceId: claudeInstanceId,
+                model: "claude-fable-5-2",
+                options: [
+                  { id: "effort", value: "medium" },
+                  { id: "fastMode", value: false },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      yield* fs.writeFileString(
+        path.join(exportDir, "codex.json"),
+        JSON.stringify({
+          health: { fallback_eligible: false, auth_healthy: false },
+          plans: [
+            { status: "active", stale: false, five_hour_used_pct: 20, weekly_used_pct: 30 },
+            { status: "active", stale: false, five_hour_used_pct: 20, weekly_used_pct: 30 },
+          ],
+        }),
+      );
+      const loadedV1 = yield* loadQuotaFallbackContext({ stateDir, agentLbExportDir: exportDir });
+      assert.equal(loadedV1.fallbackChain?.chains?.neon?.length, 3);
+      assert.equal(loadedV1.poolHealth.codex?.fallbackEligible, false);
+      assert.isFalse(isCodexPoolHealthy(loadedV1.poolHealth.codex));
+      const resolvedV1 = resolveQuotaFallbackModelSelection(
+        baseSettings,
+        projectId,
+        { instanceId: agyInstanceId, model: "gemini-4-neon", options: [] },
+        loadedV1,
+      );
+      assert.deepEqual(resolvedV1, {
+        instanceId: claudeInstanceId,
+        model: "claude-fable-5-2",
+        options: [
+          { id: "effort", value: "medium" },
+          { id: "fastMode", value: false },
+        ],
+      });
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
