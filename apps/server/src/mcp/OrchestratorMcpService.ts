@@ -118,7 +118,7 @@ import {
   runtimeModeRank,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
-import { isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
+import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import {
   errorMessage,
   failure,
@@ -1797,16 +1797,64 @@ const make = Effect.gen(function* () {
     return task;
   });
 
+  const loadBoundThread = Effect.fn("OrchestratorMcpService.loadBoundThread")(function* (
+    threadId: ThreadId,
+    limits: {
+      readonly runtimeMode: RuntimeMode;
+      readonly interactionMode: ProviderInteractionMode;
+    },
+  ) {
+    const shell = yield* threadManagement
+      .getThreadShell(threadId)
+      .pipe(Effect.mapError(threadManagementFailure));
+    if (shell === null || shell.deletedAt !== null) {
+      return yield* threadNotFound(threadManagement, threadId, `Thread ${threadId} was not found.`);
+    }
+    yield* assertTargetWithinLimits(limits, shell);
+    return shell;
+  });
+
   return OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope);
-      const projectId = yield* resolveProjectTarget(parent, input.projectId);
+      if (input.threadId !== undefined && input.bindToCurrentThread === false) {
+        return yield* failure(
+          "invalid_request",
+          "Cannot pass both threadId and bindToCurrentThread=false.",
+        );
+      }
+      const targetThread =
+        input.threadId === undefined ? undefined : yield* loadBoundThread(input.threadId, limits);
+      if (
+        targetThread !== undefined &&
+        input.projectId !== undefined &&
+        input.projectId !== targetThread.projectId
+      ) {
+        return yield* failure("invalid_request", "threadId belongs to a different project.");
+      }
+      if (
+        targetThread !== undefined &&
+        parent !== undefined &&
+        targetThread.id !== parent.thread.id
+      ) {
+        yield* assertLiveCaller(scope, parent);
+      }
+      const projectId =
+        targetThread !== undefined
+          ? targetThread.projectId
+          : yield* resolveProjectTarget(parent, input.projectId);
       yield* assertLiveCallerForOtherProject(scope, parent, projectId);
       const project = yield* requireProject(projectId);
       const bindToCurrentThread =
-        input.bindToCurrentThread ??
-        (parent !== undefined && parent.thread.projectId === projectId);
-      if (bindToCurrentThread && (parent === undefined || parent.thread.projectId !== projectId)) {
+        targetThread !== undefined
+          ? true
+          : (input.bindToCurrentThread ??
+            (parent !== undefined && parent.thread.projectId === projectId));
+      if (
+        targetThread === undefined &&
+        bindToCurrentThread &&
+        (parent === undefined || parent.thread.projectId !== projectId)
+      ) {
         return yield* failure(
           "invalid_request",
           parent === undefined
@@ -1815,18 +1863,26 @@ const make = Effect.gen(function* () {
         );
       }
       const modelSelection =
-        parent?.thread.modelSelection ?? (yield* projectDefaultModelSelection(project));
+        targetThread?.modelSelection ??
+        parent?.thread.modelSelection ??
+        (yield* projectDefaultModelSelection(project));
       const derivedTitle = input.prompt.split("\n")[0]?.trim() ?? "";
       const title =
         input.title ?? (derivedTitle.length > 0 ? derivedTitle.slice(0, 80) : "Scheduled task");
+      const threadId =
+        targetThread !== undefined
+          ? targetThread.id
+          : bindToCurrentThread && parent !== undefined
+            ? parent.thread.id
+            : null;
       const upsertInput: ScheduledTaskUpsertInput = {
         title,
         prompt: input.prompt,
         enabled: input.enabled ?? true,
         schedule: input.schedule,
         projectId,
-        threadId: bindToCurrentThread && parent !== undefined ? parent.thread.id : null,
-        workspaceStrategy: scheduledTaskWorkspaceStrategy(bindToCurrentThread),
+        threadId,
+        workspaceStrategy: scheduledTaskWorkspaceStrategy(threadId !== null),
         modelSelection,
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
@@ -1891,28 +1947,40 @@ const make = Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
-        if (
-          input.bindToCurrentThread === true &&
-          (parent === undefined || parent.thread.projectId !== existing.projectId)
-        ) {
+        if (input.threadId !== undefined && input.bindToCurrentThread === false) {
           return yield* failure(
             "invalid_request",
-            parent === undefined
-              ? "bindToCurrentThread needs an agent running inside a T3 thread."
-              : "bindToCurrentThread binds to this thread, which belongs to a different project.",
+            "Cannot pass both threadId and bindToCurrentThread=false.",
           );
         }
-        const threadId =
-          input.bindToCurrentThread === undefined
-            ? existing.threadId
-            : input.bindToCurrentThread && parent !== undefined
-              ? parent.thread.id
-              : null;
-        // Update workspace strategy on rebinding so unbound root tasks cannot run in the shared checkout.
-        const workspaceStrategy =
-          input.bindToCurrentThread === undefined
-            ? existing.workspaceStrategy
-            : scheduledTaskWorkspaceStrategy(input.bindToCurrentThread);
+        let threadId = existing.threadId;
+        let workspaceStrategy = existing.workspaceStrategy;
+        if (input.threadId !== undefined) {
+          const targetThread = yield* loadBoundThread(input.threadId, limits);
+          if (targetThread.projectId !== existing.projectId) {
+            return yield* failure("invalid_request", "threadId belongs to a different project.");
+          }
+          if (parent !== undefined && targetThread.id !== parent.thread.id) {
+            yield* assertLiveCaller(scope, parent);
+          }
+          threadId = targetThread.id;
+          workspaceStrategy = scheduledTaskWorkspaceStrategy(true);
+        } else if (input.bindToCurrentThread !== undefined) {
+          if (
+            input.bindToCurrentThread === true &&
+            (parent === undefined || parent.thread.projectId !== existing.projectId)
+          ) {
+            return yield* failure(
+              "invalid_request",
+              parent === undefined
+                ? "bindToCurrentThread needs an agent running inside a T3 thread."
+                : "bindToCurrentThread binds to this thread, which belongs to a different project.",
+            );
+          }
+          threadId = input.bindToCurrentThread && parent !== undefined ? parent.thread.id : null;
+          // Update workspace strategy on rebinding so unbound root tasks cannot run in the shared checkout.
+          workspaceStrategy = scheduledTaskWorkspaceStrategy(input.bindToCurrentThread);
+        }
         const upsertInput: ScheduledTaskUpsertInput = {
           id: existing.id,
           title: input.title ?? existing.title,
