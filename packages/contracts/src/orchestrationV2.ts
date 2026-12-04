@@ -689,6 +689,19 @@ export const OrchestrationV2RunStopReason = Schema.Literals([
 ]);
 export type OrchestrationV2RunStopReason = typeof OrchestrationV2RunStopReason.Type;
 
+export const OrchestrationV2TaskRole = Schema.Literals([
+  "implementation",
+  "research",
+  "review",
+  "design",
+  "test",
+  "general",
+]);
+export type OrchestrationV2TaskRole = typeof OrchestrationV2TaskRole.Type;
+
+export const OrchestrationV2TaskClass = TrimmedNonEmptyString;
+export type OrchestrationV2TaskClass = typeof OrchestrationV2TaskClass.Type;
+
 export const OrchestrationV2Run = Schema.Struct({
   id: RunId,
   threadId: ThreadId,
@@ -727,6 +740,8 @@ export const OrchestrationV2Run = Schema.Struct({
   ),
   delegatedCompletion: Schema.optional(OrchestrationV2DelegatedCompletionCohort),
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+  role: Schema.optional(OrchestrationV2TaskRole),
+  taskClass: Schema.optional(OrchestrationV2TaskClass),
 });
 export type OrchestrationV2Run = typeof OrchestrationV2Run.Type;
 
@@ -900,6 +915,8 @@ export const OrchestrationV2Subagent = Schema.Struct({
   title: Schema.NullOr(Schema.String),
   model: Schema.NullOr(Schema.String),
   modelSelection: Schema.optional(ModelSelection),
+  role: Schema.optional(OrchestrationV2TaskRole),
+  taskClass: Schema.optional(OrchestrationV2TaskClass),
   completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   status: Schema.Literals([
@@ -3129,6 +3146,8 @@ export const OrchestrationV2Command = Schema.Union([
     attachments: Schema.Array(ChatAttachment),
     titleSeed: Schema.optional(TrimmedNonEmptyString),
     modelSelection: Schema.optional(ModelSelection),
+    role: Schema.optional(OrchestrationV2TaskRole),
+    taskClass: Schema.optional(OrchestrationV2TaskClass),
     sourcePlanRef: Schema.optional(Schema.Struct({ threadId: ThreadId, planId: PlanId })),
     restartContinuationOfRunId: Schema.optional(RunId),
     usageLimitContinuationOfRunId: Schema.optional(RunId),
@@ -3291,6 +3310,8 @@ export const OrchestrationV2Command = Schema.Union([
     parentNodeId: NodeId,
     task: TrimmedNonEmptyString,
     title: Schema.optional(TrimmedNonEmptyString),
+    role: Schema.optional(OrchestrationV2TaskRole),
+    taskClass: Schema.optional(OrchestrationV2TaskClass),
     modelSelection: ModelSelection,
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
@@ -3405,6 +3426,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     title: Schema.optional(TrimmedNonEmptyString),
     driver: ProviderDriverKind,
     modelSelection: ModelSelection,
+    role: Schema.optional(OrchestrationV2TaskRole),
+    taskClass: Schema.optional(OrchestrationV2TaskClass),
     remoteChild: OrchestrationV2RemoteTaskChild,
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
   }),

@@ -28,5 +28,9 @@ export function preserveRunRecordedFields(
     (next.status === "cancelled" || next.status === "interrupted" || next.status === "failed")
       ? { stopReason: current.stopReason }
       : {}),
+    ...(next.role === undefined && current.role !== undefined ? { role: current.role } : {}),
+    ...(next.taskClass === undefined && current.taskClass !== undefined
+      ? { taskClass: current.taskClass }
+      : {}),
   };
 }

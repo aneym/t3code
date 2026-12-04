@@ -36,8 +36,12 @@ import {
   OrchestrationV2CreationSource,
   OrchestrationV2RunCancellationReason,
   OrchestrationV2RunStatus,
+  OrchestrationV2RunStopReason,
+  OrchestrationV2TaskClass,
+  OrchestrationV2TaskRole,
   ThreadOrganizeRefusalReason,
 } from "./orchestrationV2.ts";
+import { TurnTokenUsage } from "./providerRuntime.ts";
 import { ProviderOptionSelection, ProviderOptionSelectionValue } from "./model.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
@@ -118,14 +122,7 @@ export const OrchestratorMcpInteractionMode = Schema.Union([
 ]);
 export type OrchestratorMcpInteractionMode = typeof OrchestratorMcpInteractionMode.Type;
 
-export const OrchestratorMcpTaskRole = Schema.Literals([
-  "implementation",
-  "research",
-  "review",
-  "design",
-  "test",
-  "general",
-]);
+export const OrchestratorMcpTaskRole = OrchestrationV2TaskRole;
 export type OrchestratorMcpTaskRole = typeof OrchestratorMcpTaskRole.Type;
 
 export const OrchestratorMcpDelegatedTaskStatus = Schema.Literals([
@@ -153,6 +150,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   target: Schema.optional(OrchestratorMcpTarget),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
+  taskClass: Schema.optional(OrchestrationV2TaskClass),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
       description:
@@ -388,8 +386,13 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   ordinal: PositiveInt,
   status: OrchestrationV2RunStatus,
   cancellationReason: Schema.optional(Schema.NullOr(OrchestrationV2RunCancellationReason)),
+  stopReason: Schema.optional(Schema.NullOr(OrchestrationV2RunStopReason)),
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
+  options: Schema.optional(Schema.Array(ProviderOptionSelection)),
+  turnTokenUsage: Schema.optional(Schema.NullOr(TurnTokenUsage)),
+  isQuotaFallback: Schema.optional(Schema.Boolean),
+  taskClass: Schema.optional(Schema.NullOr(Schema.String)),
   requestedAt: IsoDateTime,
   startedAt: Schema.NullOr(IsoDateTime),
   completedAt: Schema.NullOr(IsoDateTime),

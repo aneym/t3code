@@ -87,6 +87,29 @@ export function resolveInteractionMode(
     : Effect.succeed(resolved);
 }
 
+/** Structured task class persisted on delegated subagents and runs. */
+export function resolveDelegatedTaskClass(
+  input: Pick<OrchestratorMcpDelegateTaskInput, "role" | "taskClass">,
+): string | undefined {
+  if (input.taskClass !== undefined) {
+    const trimmed = input.taskClass.trim();
+    if (trimmed !== "") return trimmed;
+  }
+  switch (input.role) {
+    case "design":
+      return "visual_ui";
+    case "review":
+      return "review_judge";
+    case "research":
+    case "implementation":
+    case "test":
+    case "general":
+      return input.role;
+    case undefined:
+      return undefined;
+  }
+}
+
 /** The task as its child receives it, with the role the caller asked for. */
 export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
   return input.role === undefined || input.role === "general"

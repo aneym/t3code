@@ -16,6 +16,7 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
+  RunAttemptId,
   RunId,
   ThreadId,
   type OrchestrationV2ServerCommand,
@@ -3041,6 +3042,137 @@ describe("OrchestratorMcpService thread stop", () => {
         assert.equal(result.thread.restartRecoveryPending, true);
         assert.equal(result.thread.latestRunCancellationReason, "server_restart");
         assert.equal(result.recentRuns[0]?.cancellationReason, "server_restart");
+      }),
+  );
+
+  it.effect(
+    "t3_thread_read exposes turnTokenUsage, stopReason, options, isQuotaFallback, and taskClass on recentRuns",
+    () =>
+      Effect.gen(function* () {
+        const targetId = ThreadId.make("thread:mcp-telemetry-fields");
+        const runId = RunId.make("run:mcp-telemetry-fields:1");
+        const attemptId = RunAttemptId.make("attempt:mcp-telemetry-fields:1");
+        const rootNodeId = NodeId.make("node:mcp-telemetry-fields:1");
+        const now = DateTime.makeUnsafe("2026-12-04T18:00:00.000Z");
+        const shell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(targetId, {
+            activeRunId: null,
+          }),
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("gemini"),
+            model: "gemini-4-neon",
+            options: [{ id: "thought_level", value: "medium" }],
+          },
+        };
+        const projection = {
+          ...idleThreadProjection(shell),
+          runs: [
+            {
+              id: runId,
+              threadId: targetId,
+              ordinal: 1,
+              providerInstanceId: shell.providerInstanceId,
+              modelSelection: shell.modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make("quota-fallback:run:prior:1"),
+              rootNodeId,
+              activeAttemptId: attemptId,
+              status: "completed" as const,
+              stopReason: "completed" as const,
+              role: "review" as const,
+              taskClass: "review_judge",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+          providerTurns: [
+            {
+              id: ProviderTurnId.make("provider-turn:mcp-telemetry-fields:1"),
+              threadId: targetId,
+              runId,
+              attemptId,
+              nodeId: rootNodeId,
+              providerThreadId: ProviderThreadId.make("provider-thread:mcp-telemetry-fields:1"),
+              driver: ProviderDriverKind.make("antigravity"),
+              providerInstanceId: shell.providerInstanceId,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "completed" as const,
+              startedAt: now,
+              completedAt: now,
+              turnTokenUsage: {
+                usageScope: "main_agent" as const,
+                hasSubagents: false,
+                usageStatus: "complete" as const,
+                inputTokens: 1000,
+                outputTokens: 234,
+              },
+            },
+          ],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const client: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:mcp-telemetry-fields"),
+          requestNamespace: "client:mcp-telemetry-fields",
+          thread: undefined,
+          client: {
+            sessionId: "mcp-telemetry-fields",
+            label: "Codex",
+            access: "full-access",
+          },
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const result = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.flatMap((mcp) => mcp.readThread(client, { threadId: targetId })),
+          Effect.provide(
+            layerOrchestratorService.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  NodeServices.layer,
+                  Layer.mock(ThreadManagementService.ThreadManagementService)({
+                    getThreadShell: () => Effect.succeed(shell),
+                    getThreadRecords: () => Effect.succeed(projection),
+                    getProjectThreadRecords: () => Effect.succeed(projection),
+                    getTimelinePage: () =>
+                      Effect.succeed({
+                        items: [],
+                        totalItems: 0,
+                        totalVisibleItems: 0,
+                        hasMore: false,
+                        nextAfterPosition: null,
+                      }),
+                  }),
+                  ServerSettings.layerTest(),
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({
+                    getProviders: Effect.succeed([]),
+                  }),
+                  Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                    list: () => Effect.succeed([]),
+                  }),
+                  Layer.mock(ProjectService.ProjectService)({}),
+                  Layer.mock(SecretRequests.SecretRequests)({}),
+                  Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                  Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                ),
+              ),
+            ),
+          ),
+        );
+        const run = result.recentRuns[0];
+        assert.equal(run?.stopReason, "completed");
+        assert.deepEqual(run?.options, [{ id: "thought_level", value: "medium" }]);
+        assert.deepEqual(run?.turnTokenUsage, {
+          usageScope: "main_agent",
+          hasSubagents: false,
+          usageStatus: "complete",
+          inputTokens: 1000,
+          outputTokens: 234,
+        });
+        assert.equal(run?.isQuotaFallback, true);
+        assert.equal(run?.taskClass, "review_judge");
       }),
   );
 });

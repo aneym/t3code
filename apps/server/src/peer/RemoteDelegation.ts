@@ -28,6 +28,7 @@ import type * as Tool from "effect/ai/Tool";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
+  resolveDelegatedTaskClass,
   resolveInteractionMode,
   resolveRuntimeMode,
   taskPrompt,
@@ -286,6 +287,7 @@ const make = Effect.gen(function* () {
         ...(launched.runId === null ? {} : { runId: launched.runId }),
         ...(worktreeBase === undefined ? {} : { worktreeBase }),
       };
+      const taskClass = resolveDelegatedTaskClass(input);
       const recorded = yield* threads
         .dispatch({
           type: "delegated_task.remote.request",
@@ -295,6 +297,8 @@ const make = Effect.gen(function* () {
           parentNodeId,
           task,
           ...(input.title === undefined ? {} : { title: input.title }),
+          ...(input.role === undefined ? {} : { role: input.role }),
+          ...(taskClass === undefined ? {} : { taskClass }),
           // The driver runs there; this side only labels the task with it.
           driver: ProviderDriverKind.make("remote"),
           modelSelection: launched.modelSelection,

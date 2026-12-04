@@ -240,15 +240,20 @@ export const AntigravityDriver: ProviderDriver<
               ),
             ),
       );
+      const { processEnvironment: runtimeProcessEnvironment, ...runtimeInput } = input;
+      const runtimeBaseEnv =
+        runtimeProcessEnvironment === undefined
+          ? processEnvironment
+          : { ...processEnvironment, ...runtimeProcessEnvironment };
       const runtime = yield* makeAntigravityAcpRuntime({
-        ...input,
+        ...runtimeInput,
         authMethod: auth.authMethod,
         childProcessSpawner: spawner,
         spawn: buildAntigravityAcpSpawnInput({
           installation: executable,
           profile,
           cwd: input.cwd,
-          baseEnv: processEnvironment,
+          baseEnv: runtimeBaseEnv,
           auth,
           runtimeTempDirectory,
         }),

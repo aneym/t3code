@@ -1659,6 +1659,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             resolvedRuntime?.environment ?? adapterOptions.environment,
             input.threadId,
             adapterOptions.environmentId,
+            input.taskClass === undefined ? undefined : { taskClass: input.taskClass },
           ),
         });
         const mcpAppPrefetch = yield* makeCodexMcpAppPrefetch((threadId, server, uri) =>

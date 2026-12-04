@@ -9,6 +9,8 @@ import {
   NodeId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   TurnItemId,
+  latestProviderTurnForAttempt,
+  type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -94,6 +96,7 @@ import {
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import { runOutcome } from "../orchestration-v2/RestartBackgroundNote.ts";
+import { isQuotaFallbackMessageId } from "../orchestration-v2/QuotaFallback.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -113,6 +116,7 @@ import {
 import * as Metrics from "../observability/Metrics.ts";
 import {
   interactionModeRank,
+  resolveDelegatedTaskClass,
   resolveInteractionMode,
   resolveRuntimeMode,
   runtimeModeRank,
@@ -742,14 +746,32 @@ function threadDetail(
   };
 }
 
-function threadRun(run: OrchestrationV2Run): OrchestratorMcpThreadRun {
+function threadRun(
+  run: OrchestrationV2Run,
+  providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn> = [],
+): OrchestratorMcpThreadRun {
+  const providerTurn =
+    (run.activeAttemptId === undefined || run.activeAttemptId === null
+      ? undefined
+      : latestProviderTurnForAttempt(providerTurns, run.activeAttemptId)) ??
+    (run.rootNodeId === undefined
+      ? undefined
+      : providerTurns.findLast(
+          (candidate) =>
+            candidate.nodeId === run.rootNodeId && candidate.turnTokenUsage !== undefined,
+        ));
   return {
     runId: run.id,
     ordinal: run.ordinal,
     status: run.status,
     ...(run.cancellationReason === undefined ? {} : { cancellationReason: run.cancellationReason }),
+    stopReason: run.stopReason ?? null,
     providerInstanceId: run.modelSelection.instanceId,
     model: run.modelSelection.model,
+    options: run.modelSelection.options ?? [],
+    turnTokenUsage: providerTurn?.turnTokenUsage ?? null,
+    isQuotaFallback: isQuotaFallbackMessageId(run.userMessageId),
+    taskClass: run.taskClass ?? null,
     requestedAt: DateTime.formatIso(run.requestedAt),
     startedAt: run.startedAt === null ? null : DateTime.formatIso(run.startedAt),
     completedAt: run.completedAt === null ? null : DateTime.formatIso(run.completedAt),
@@ -1116,6 +1138,7 @@ const make = Effect.gen(function* () {
     const target = yield* threadManagement
       .getProjectThreadRecords({ projectId: shell.projectId, threadId }, [
         "runs",
+        "providerTurns",
         "runtimeRequests",
         "contextTransfers",
       ])
@@ -2317,6 +2340,7 @@ const make = Effect.gen(function* () {
       // ThreadManagementService.dispatch is the chokepoint for this command
       // type's own enablement check, using the same command id and its
       // receipt-replay exemption, so no separate assert runs here.
+      const resolvedTaskClass = resolveDelegatedTaskClass(input);
       const result = yield* threadManagement
         .dispatch({
           type: "delegated_task.request",
@@ -2328,6 +2352,8 @@ const make = Effect.gen(function* () {
           parentNodeId: parentRun.rootNodeId,
           task: taskPrompt(input),
           ...(input.title === undefined ? {} : { title: input.title }),
+          ...(input.role === undefined ? {} : { role: input.role }),
+          ...(resolvedTaskClass === undefined ? {} : { taskClass: resolvedTaskClass }),
           modelSelection: target.modelSelection,
           runtimeMode,
           interactionMode,
@@ -2945,7 +2971,7 @@ const make = Effect.gen(function* () {
         recentRuns: target.runs
           .toSorted((left, right) => right.ordinal - left.ordinal)
           .slice(0, input.runLimit ?? DEFAULT_THREAD_RUN_LIMIT)
-          .map(threadRun),
+          .map((run) => threadRun(run, target.providerTurns)),
         items: page.map((row) =>
           timelineItem({
             row,

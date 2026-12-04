@@ -1,4 +1,10 @@
+import * as NodeOS from "node:os";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import {
+  ProviderDriverKind,
   ProviderInstanceId,
   resolveProjectProviderInstanceEnabled,
   type ModelSelection,
@@ -7,49 +13,540 @@ import {
 } from "@t3tools/contracts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 
+const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
+const CODEX_DRIVER = ProviderDriverKind.make("codex");
+const ANTIGRAVITY_DRIVER = ProviderDriverKind.make("antigravity");
+
+const DEFAULT_CLAUDE_FALLBACK_MODEL = "claude-fable-5-2";
+const SECONDARY_CLAUDE_FALLBACK_MODEL = "claude-opus-5-5";
+const DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-4-neon";
 const DEFAULT_CODEX_QUOTA_FALLBACK_MODEL = "sol-latest";
+
+const CODEX_MIN_USABLE_SEATS = 2;
+const CODEX_MAX_FIVE_HOUR_USED_PCT = 85;
+const CODEX_MAX_FAIL_RATE_24H = 0.05;
+
+const VISUAL_TASK_CLASSES = new Set([
+  "visual",
+  "visual_ui",
+  "visual-ui",
+  "ui",
+  "design",
+  "share_page",
+  "share-page",
+]);
 
 export const QUOTA_FALLBACK_MESSAGE_PREFIX = "quota-fallback:";
 
-export function isQuotaFallbackMessageId(messageId: string): boolean {
-  return messageId.startsWith(QUOTA_FALLBACK_MESSAGE_PREFIX);
+export interface QuotaFallbackChainEntry {
+  readonly label?: string;
+  readonly target?: boolean;
+  readonly modelSelection: ModelSelection;
+}
+
+export interface QuotaFallbackChainConfig {
+  readonly chain?: ReadonlyArray<QuotaFallbackChainEntry>;
+  readonly laneChain?: ReadonlyArray<QuotaFallbackChainEntry>;
+}
+
+export interface CodexPoolHealth {
+  readonly usableSeats: number;
+  readonly usableSeatsUnderFiveHourCap?: number;
+  readonly fiveHourUsedPct: number | null;
+  readonly failRate24h: number | null;
+}
+
+export interface ClaudePoolHealth {
+  readonly usableSeats: number;
+}
+
+export interface GeminiPoolHealth {
+  readonly usableNow: boolean;
+}
+
+export interface QuotaFallbackPoolHealth {
+  readonly codex?: CodexPoolHealth;
+  readonly claude?: ClaudePoolHealth;
+  readonly gemini?: GeminiPoolHealth;
+}
+
+export interface ResolveQuotaFallbackOptions {
+  readonly isLaneThread?: boolean;
+  readonly taskClass?: string;
+  readonly fallbackChain?: QuotaFallbackChainConfig | null;
+  readonly poolHealth?: QuotaFallbackPoolHealth | null;
+}
+
+export interface LoadQuotaFallbackContextOptions {
+  readonly stateDir?: string;
+  readonly fallbackChainPath?: string;
+  readonly agentLbExportDir?: string;
+}
+
+export function isQuotaFallbackMessageId(messageId: string | null | undefined): boolean {
+  return typeof messageId === "string" && messageId.startsWith(QUOTA_FALLBACK_MESSAGE_PREFIX);
+}
+
+export function isCodexPoolHealthy(codex: CodexPoolHealth | undefined): boolean {
+  if (codex === undefined) return false;
+  const eligibleSeats = codex.usableSeatsUnderFiveHourCap ?? codex.usableSeats;
+  if (codex.usableSeats < CODEX_MIN_USABLE_SEATS || eligibleSeats < CODEX_MIN_USABLE_SEATS) {
+    return false;
+  }
+  if (codex.fiveHourUsedPct !== null && codex.fiveHourUsedPct >= CODEX_MAX_FIVE_HOUR_USED_PCT) {
+    return false;
+  }
+  if (codex.failRate24h !== null && codex.failRate24h >= CODEX_MAX_FAIL_RATE_24H) {
+    return false;
+  }
+  return true;
+}
+
+function isVisualTaskClass(taskClass: string | undefined): boolean {
+  if (taskClass === undefined) return false;
+  return VISUAL_TASK_CLASSES.has(taskClass.trim().toLowerCase());
+}
+
+function resolveDriver(
+  settings: ServerSettings,
+  instanceId: ProviderInstanceId,
+): ProviderDriverKind | undefined {
+  return settings.providerInstances[instanceId]?.driver;
+}
+
+function isCandidateHealthy(
+  driver: ProviderDriverKind | undefined,
+  poolHealth: QuotaFallbackPoolHealth | null | undefined,
+  allowUnknownCodex: boolean,
+): boolean {
+  if (driver === "codex") {
+    if (poolHealth?.codex !== undefined) {
+      return isCodexPoolHealthy(poolHealth.codex);
+    }
+    return allowUnknownCodex;
+  }
+  if (driver === "claudeAgent") {
+    if (poolHealth?.claude !== undefined) {
+      return poolHealth.claude.usableSeats > 0;
+    }
+    return true;
+  }
+  if (driver === "antigravity") {
+    if (poolHealth?.gemini !== undefined) {
+      return poolHealth.gemini.usableNow;
+    }
+    return true;
+  }
+  return true;
+}
+
+function isCandidateAllowedForTaskClass(
+  driver: ProviderDriverKind | undefined,
+  taskClass: string | undefined,
+): boolean {
+  if (!isVisualTaskClass(taskClass)) return true;
+  return driver === "claudeAgent";
+}
+
+const decodeUnknownJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+
+function readJsonFile(fileSystem: FileSystem.FileSystem, filePath: string): Effect.Effect<unknown> {
+  return fileSystem.readFileString(filePath).pipe(
+    Effect.flatMap(decodeUnknownJson),
+    Effect.orElseSucceed(() => null),
+  );
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseModelSelection(value: unknown): ModelSelection | null {
+  const record = asRecord(value);
+  if (record === null) return null;
+  const instanceId = record.instanceId;
+  const model = record.model;
+  if (typeof instanceId !== "string" || instanceId.trim() === "") return null;
+  if (typeof model !== "string" || model.trim() === "") return null;
+  const rawOptions = Array.isArray(record.options) ? record.options : undefined;
+  const options = rawOptions
+    ?.map((entry) => {
+      const option = asRecord(entry);
+      if (option === null || typeof option.id !== "string") return null;
+      const optionValue = option.value;
+      if (typeof optionValue !== "string" && typeof optionValue !== "boolean") {
+        return null;
+      }
+      return { id: option.id, value: optionValue };
+    })
+    .filter((entry): entry is { id: string; value: string | boolean } => entry !== null);
+  return {
+    instanceId: ProviderInstanceId.make(instanceId.trim()),
+    model: model.trim(),
+    ...(options === undefined ? {} : { options }),
+  };
+}
+
+function parseChainEntries(value: unknown): ReadonlyArray<QuotaFallbackChainEntry> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const entries: Array<QuotaFallbackChainEntry> = [];
+  for (const raw of value) {
+    const record = asRecord(raw);
+    if (record === null) continue;
+    const modelSelection = parseModelSelection(record.modelSelection);
+    if (modelSelection === null) continue;
+    entries.push({
+      ...(typeof record.label === "string" ? { label: record.label } : {}),
+      ...(typeof record.target === "boolean" ? { target: record.target } : {}),
+      modelSelection,
+    });
+  }
+  return entries;
+}
+
+function parseQuotaFallbackChainConfig(raw: unknown): QuotaFallbackChainConfig | null {
+  const record = asRecord(raw);
+  if (record === null) return null;
+  const chain = parseChainEntries(record.chain);
+  const laneChain = parseChainEntries(record.laneChain);
+  if (chain === undefined && laneChain === undefined) return null;
+  return {
+    ...(chain === undefined ? {} : { chain }),
+    ...(laneChain === undefined ? {} : { laneChain }),
+  };
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function extractCodexFailRate24h(telemetry: unknown): number | null {
+  const root = asRecord(telemetry);
+  if (root === null) return null;
+  const providers = asRecord(root.providers);
+  const codex = asRecord(providers?.codex ?? root.codex);
+  if (codex === null) return null;
+  const direct =
+    finiteNumber(codex.fail_rate_24h) ??
+    finiteNumber(codex.failRate24h) ??
+    finiteNumber(codex.failure_rate_24h);
+  if (direct !== null) {
+    return direct > 1 ? direct / 100 : direct;
+  }
+  const pct = finiteNumber(codex.fail_pct_24h) ?? finiteNumber(codex.failPct24h);
+  return pct !== null ? pct / 100 : null;
+}
+
+function parseCodexPoolHealth(raw: unknown, telemetry?: unknown): CodexPoolHealth | undefined {
+  const root = asRecord(raw);
+  if (root === null) return undefined;
+  const plans = Array.isArray(root.plans) ? root.plans : null;
+  if (plans === null) return undefined;
+
+  let usableSeats = 0;
+  let usableSeatsUnderFiveHourCap = 0;
+  const fiveHourReadings: Array<number> = [];
+
+  for (const item of plans) {
+    const plan = asRecord(item);
+    if (plan === null) continue;
+    const status = typeof plan.status === "string" ? plan.status.toLowerCase() : "";
+    const stale = plan.stale === true;
+    const fiveHour = finiteNumber(plan.five_hour_used_pct);
+    const weekly = finiteNumber(plan.weekly_used_pct);
+    const isUsable =
+      status === "active" &&
+      !stale &&
+      (fiveHour === null || fiveHour < 100) &&
+      (weekly === null || weekly < 100);
+    if (!isUsable) continue;
+    usableSeats += 1;
+    if (fiveHour === null || fiveHour < CODEX_MAX_FIVE_HOUR_USED_PCT) {
+      usableSeatsUnderFiveHourCap += 1;
+    }
+    if (fiveHour !== null) {
+      fiveHourReadings.push(fiveHour);
+    }
+  }
+
+  const fiveHourUsedPct =
+    fiveHourReadings.length === 0
+      ? null
+      : fiveHourReadings.reduce((sum, value) => sum + value, 0) / fiveHourReadings.length;
+
+  return {
+    usableSeats,
+    usableSeatsUnderFiveHourCap,
+    fiveHourUsedPct,
+    failRate24h: extractCodexFailRate24h(telemetry),
+  };
+}
+
+function parseClaudePoolHealth(raw: unknown): ClaudePoolHealth | undefined {
+  const root = asRecord(raw);
+  if (root === null) return undefined;
+  const summary = asRecord(root.pool_summary);
+  if (summary !== null && Array.isArray(summary.usable_now)) {
+    return { usableSeats: summary.usable_now.length };
+  }
+  if (Array.isArray(root.accounts_now)) {
+    let usableSeats = 0;
+    for (const item of root.accounts_now) {
+      const account = asRecord(item);
+      if (account?.usable_now === true) usableSeats += 1;
+    }
+    return { usableSeats };
+  }
+  return undefined;
+}
+
+function parseGeminiPoolHealth(raw: unknown): GeminiPoolHealth | undefined {
+  const root = asRecord(raw);
+  if (root === null) return undefined;
+  if (!Array.isArray(root.plans) || root.plans.length === 0) return undefined;
+  let sawBoolean = false;
+  for (const item of root.plans) {
+    const plan = asRecord(item);
+    if (typeof plan?.usable_now === "boolean") {
+      sawBoolean = true;
+      if (plan.usable_now) return { usableNow: true };
+    }
+  }
+  return sawBoolean ? { usableNow: false } : undefined;
+}
+
+function defaultStateDir(path: Path.Path): string {
+  if (process.env.T3CODE_STATE_DIR && process.env.T3CODE_STATE_DIR.trim() !== "") {
+    return process.env.T3CODE_STATE_DIR.trim();
+  }
+  const home =
+    process.env.T3CODE_HOME && process.env.T3CODE_HOME.trim() !== ""
+      ? process.env.T3CODE_HOME.trim()
+      : path.join(NodeOS.homedir(), ".t3");
+  return path.join(home, "userdata");
+}
+
+function defaultAgentLbExportDir(path: Path.Path): string {
+  if (process.env.AGENT_LB_EXPORT_DIR && process.env.AGENT_LB_EXPORT_DIR.trim() !== "") {
+    return process.env.AGENT_LB_EXPORT_DIR.trim();
+  }
+  return path.join(NodeOS.homedir(), ".agent-rails", "factory", "agent-lb-export");
+}
+
+export const loadQuotaFallbackContext = Effect.fn("orchestrationV2.loadQuotaFallbackContext")(
+  function* (options?: LoadQuotaFallbackContextOptions): Effect.fn.Return<
+    {
+      readonly fallbackChain: QuotaFallbackChainConfig | null;
+      readonly poolHealth: QuotaFallbackPoolHealth;
+    },
+    never,
+    FileSystem.FileSystem | Path.Path
+  > {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = options?.stateDir ?? defaultStateDir(path);
+    const fallbackChainPath =
+      options?.fallbackChainPath ?? path.join(stateDir, "model-fallback-chain.json");
+    const exportDir = options?.agentLbExportDir ?? defaultAgentLbExportDir(path);
+
+    const [rawChain, rawTelemetry, rawCodex, rawHeadroom, rawGemini] = yield* Effect.all([
+      readJsonFile(fileSystem, fallbackChainPath),
+      readJsonFile(fileSystem, path.join(exportDir, "routing-telemetry-7d.json")),
+      readJsonFile(fileSystem, path.join(exportDir, "codex.json")),
+      readJsonFile(fileSystem, path.join(exportDir, "headroom.json")),
+      readJsonFile(fileSystem, path.join(exportDir, "gemini.json")),
+    ]);
+
+    const fallbackChain = parseQuotaFallbackChainConfig(rawChain);
+    const codex = parseCodexPoolHealth(rawCodex, rawTelemetry);
+    const claude = parseClaudePoolHealth(rawHeadroom);
+    const gemini = parseGeminiPoolHealth(rawGemini);
+
+    return {
+      fallbackChain,
+      poolHealth: {
+        ...(codex === undefined ? {} : { codex }),
+        ...(claude === undefined ? {} : { claude }),
+        ...(gemini === undefined ? {} : { gemini }),
+      },
+    };
+  },
+);
+
+function findEnabledInstance(
+  settings: ServerSettings,
+  projectId: ProjectId,
+  driver: ProviderDriverKind,
+  preferredIds: ReadonlyArray<string>,
+  excludeInstanceId?: ProviderInstanceId,
+): ProviderInstanceId | undefined {
+  for (const preferred of preferredIds) {
+    const id = ProviderInstanceId.make(preferred);
+    const entry = settings.providerInstances[id];
+    if (entry === undefined || entry.driver !== driver) continue;
+    if (excludeInstanceId !== undefined && id === excludeInstanceId) continue;
+    if (resolveProjectProviderInstanceEnabled(settings, projectId, id)) {
+      return id;
+    }
+  }
+  const found = Object.entries(settings.providerInstances).find(([instanceId, entry]) => {
+    if (entry.driver !== driver) return false;
+    const id = ProviderInstanceId.make(instanceId);
+    if (excludeInstanceId !== undefined && id === excludeInstanceId) return false;
+    return resolveProjectProviderInstanceEnabled(settings, projectId, id);
+  });
+  return found === undefined ? undefined : ProviderInstanceId.make(found[0]);
+}
+
+function effortFromSelection(selection: ModelSelection, fallback: "medium" | "high"): string {
+  const existing = selection.options?.find((option) => option.id === "effort");
+  return typeof existing?.value === "string" && existing.value.trim() !== ""
+    ? existing.value
+    : fallback;
 }
 
 export function resolveQuotaFallbackModelSelection(
   settings: ServerSettings,
   projectId: ProjectId,
   failedSelection: ModelSelection,
+  options?: ResolveQuotaFallbackOptions,
 ): ModelSelection | null {
+  const isLaneThread = options?.isLaneThread === true;
+  const taskClass = options?.taskClass;
+  const poolHealth = options?.poolHealth;
+
   const configured = settings.fallbackModelSelection;
-  if (
-    configured !== null &&
-    !modelSelectionsEqual(configured, failedSelection) &&
-    resolveProjectProviderInstanceEnabled(settings, projectId, configured.instanceId)
-  ) {
-    return configured;
+  if (configured !== null) {
+    if (modelSelectionsEqual(configured, failedSelection)) {
+      return null;
+    }
+    const driver = resolveDriver(settings, configured.instanceId);
+    if (
+      resolveProjectProviderInstanceEnabled(settings, projectId, configured.instanceId) &&
+      isCandidateAllowedForTaskClass(driver, taskClass) &&
+      isCandidateHealthy(driver, poolHealth, true)
+    ) {
+      return configured;
+    }
   }
 
-  const failedInstance = settings.providerInstances[failedSelection.instanceId];
-  const isAntigravity =
-    failedInstance?.driver === "antigravity" || failedSelection.instanceId === "antigravity";
-  if (!isAntigravity) return null;
+  const chainEntries = isLaneThread
+    ? (options?.fallbackChain?.laneChain ?? options?.fallbackChain?.chain)
+    : (options?.fallbackChain?.chain ?? options?.fallbackChain?.laneChain);
 
-  const codexEntry = Object.entries(settings.providerInstances).find(
-    ([instanceId, entry]) =>
-      entry.driver === "codex" &&
-      instanceId !== failedSelection.instanceId &&
-      resolveProjectProviderInstanceEnabled(
-        settings,
-        projectId,
-        ProviderInstanceId.make(instanceId),
-      ),
-  );
-  if (codexEntry === undefined) return null;
+  if (chainEntries !== undefined) {
+    const visual = isVisualTaskClass(taskClass);
+    for (const entry of chainEntries) {
+      if (entry.target === false) continue;
+      const candidate = entry.modelSelection;
+      if (modelSelectionsEqual(candidate, failedSelection)) continue;
+      if (!visual && candidate.instanceId === failedSelection.instanceId) continue;
+      if (!resolveProjectProviderInstanceEnabled(settings, projectId, candidate.instanceId)) {
+        continue;
+      }
+      const driver = resolveDriver(settings, candidate.instanceId);
+      if (!isCandidateAllowedForTaskClass(driver, taskClass)) continue;
+      if (!isCandidateHealthy(driver, poolHealth, false)) continue;
+      return candidate;
+    }
+  }
 
-  const fallback: ModelSelection = {
-    instanceId: ProviderInstanceId.make(codexEntry[0]),
-    model: DEFAULT_CODEX_QUOTA_FALLBACK_MODEL,
-    options: [{ id: "reasoningEffort", value: "high" }],
-  };
-  return modelSelectionsEqual(fallback, failedSelection) ? null : fallback;
+  const failedDriver = resolveDriver(settings, failedSelection.instanceId);
+  const isVisual = isVisualTaskClass(taskClass);
+
+  if (isVisual) {
+    const claudeInstanceId = findEnabledInstance(settings, projectId, CLAUDE_DRIVER, [
+      failedSelection.instanceId,
+      "claudeAgent",
+    ]);
+    if (claudeInstanceId === undefined || !isCandidateHealthy(CLAUDE_DRIVER, poolHealth, false)) {
+      return null;
+    }
+    const model =
+      failedSelection.model === DEFAULT_CLAUDE_FALLBACK_MODEL
+        ? SECONDARY_CLAUDE_FALLBACK_MODEL
+        : DEFAULT_CLAUDE_FALLBACK_MODEL;
+    const fallback: ModelSelection = {
+      instanceId: claudeInstanceId,
+      model,
+      options: [
+        {
+          id: "effort",
+          value: effortFromSelection(failedSelection, isLaneThread ? "medium" : "high"),
+        },
+        { id: "fastMode", value: false },
+      ],
+    };
+    return modelSelectionsEqual(fallback, failedSelection) ? null : fallback;
+  }
+
+  if (failedDriver !== CLAUDE_DRIVER) {
+    const claudeInstanceId = findEnabledInstance(
+      settings,
+      projectId,
+      CLAUDE_DRIVER,
+      ["claudeAgent"],
+      failedSelection.instanceId,
+    );
+    if (claudeInstanceId !== undefined && isCandidateHealthy(CLAUDE_DRIVER, poolHealth, false)) {
+      const fallback: ModelSelection = {
+        instanceId: claudeInstanceId,
+        model: DEFAULT_CLAUDE_FALLBACK_MODEL,
+        options: [
+          { id: "effort", value: isLaneThread ? "medium" : "high" },
+          { id: "fastMode", value: false },
+        ],
+      };
+      if (!modelSelectionsEqual(fallback, failedSelection)) {
+        return fallback;
+      }
+    }
+  }
+
+  if (failedDriver !== ANTIGRAVITY_DRIVER) {
+    const geminiInstanceId = findEnabledInstance(
+      settings,
+      projectId,
+      ANTIGRAVITY_DRIVER,
+      ["gemini", "antigravity"],
+      failedSelection.instanceId,
+    );
+    if (
+      geminiInstanceId !== undefined &&
+      isCandidateHealthy(ANTIGRAVITY_DRIVER, poolHealth, false)
+    ) {
+      const fallback: ModelSelection = {
+        instanceId: geminiInstanceId,
+        model: DEFAULT_GEMINI_FALLBACK_MODEL,
+        options: [{ id: "thought_level", value: "medium" }],
+      };
+      if (!modelSelectionsEqual(fallback, failedSelection)) {
+        return fallback;
+      }
+    }
+  }
+
+  if (failedDriver !== CODEX_DRIVER && isCodexPoolHealthy(poolHealth?.codex)) {
+    const codexInstanceId = findEnabledInstance(
+      settings,
+      projectId,
+      CODEX_DRIVER,
+      ["codex"],
+      failedSelection.instanceId,
+    );
+    if (codexInstanceId !== undefined) {
+      const fallback: ModelSelection = {
+        instanceId: codexInstanceId,
+        model: DEFAULT_CODEX_QUOTA_FALLBACK_MODEL,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      };
+      if (!modelSelectionsEqual(fallback, failedSelection)) {
+        return fallback;
+      }
+    }
+  }
+
+  return null;
 }

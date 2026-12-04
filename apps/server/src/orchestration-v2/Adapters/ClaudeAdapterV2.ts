@@ -10401,6 +10401,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 adapterOptions.environment,
                 turnInput.appThread.id,
                 environmentId,
+                turnInput.taskClass === undefined ? undefined : { taskClass: turnInput.taskClass },
               ),
               turnInput.appThread,
               turnInput.appThread.lineage.relationshipToParent === "subagent"

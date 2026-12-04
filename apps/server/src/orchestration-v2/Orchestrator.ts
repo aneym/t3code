@@ -216,10 +216,12 @@ import { planThreadDeletion } from "./ThreadDeletion.ts";
 import { classifyInterruptStopReason } from "./RunStopReason.ts";
 import {
   isQuotaFallbackMessageId,
+  loadQuotaFallbackContext,
   QUOTA_FALLBACK_MESSAGE_PREFIX,
   resolveQuotaFallbackModelSelection,
 } from "./QuotaFallback.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -864,6 +866,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSessions = yield* ProviderSessionManagerV2;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const planThreadSelectionChange = yield* makeThreadSelectionPlanner;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const validateAutoSettlement = yield* makeAutoSettlementValidation;
   const queuedInputRelease = yield* makePendingInputQueueRelease();
@@ -5876,6 +5879,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
+        ...(command.role === undefined ? {} : { role: command.role }),
+        ...(command.taskClass === undefined ? {} : { taskClass: command.taskClass }),
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -6042,8 +6047,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     const now = yield* DateTime.now;
     if (
-      !modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
-      projection.thread.providerInstanceId !== modelSelection.instanceId
+      !isQuotaFallbackMessageId(command.messageId) &&
+      (!modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
+        projection.thread.providerInstanceId !== modelSelection.instanceId)
     ) {
       yield* emit(
         events,
@@ -6228,6 +6234,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
           : {}),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
+        ...(command.role === undefined ? {} : { role: command.role }),
+        ...(command.taskClass === undefined ? {} : { taskClass: command.taskClass }),
         ...wakeWorkStartedAt(projection.runs, command),
       };
       const attempt: OrchestrationV2RunAttempt = {
@@ -7488,6 +7496,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         prompt: command.task,
         title: command.title ?? null,
         model: command.modelSelection.model,
+        ...(command.role === undefined ? {} : { role: command.role }),
+        ...(command.taskClass === undefined ? {} : { taskClass: command.taskClass }),
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
         status: "running",
         result: null,
@@ -7589,6 +7599,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         text: command.task,
         attachments: [],
         modelSelection: command.modelSelection,
+        ...(command.role === undefined ? {} : { role: command.role }),
+        ...(command.taskClass === undefined ? {} : { taskClass: command.taskClass }),
         dispatchMode:
           command.workspaceStrategy === undefined
             ? { type: "start_immediately" }
@@ -7906,6 +7918,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         prompt: command.task,
         title: command.title ?? null,
         model: command.modelSelection.model,
+        ...(command.role === undefined ? {} : { role: command.role }),
+        ...(command.taskClass === undefined ? {} : { taskClass: command.taskClass }),
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
         status: "running",
         result: null,
@@ -13317,10 +13331,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return false;
     }
     const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+    const fallbackContext = yield* loadQuotaFallbackContext(
+      Option.isSome(serverConfig) ? { stateDir: serverConfig.value.stateDir } : undefined,
+    );
+    const isLaneThread =
+      projection.thread.lineage.relationshipToParent === "subagent" ||
+      projection.thread.createdBy === "agent" ||
+      projection.thread.automationTaskId != null ||
+      projection.thread.automationPlacementAt != null;
     const fallbackSelection = resolveQuotaFallbackModelSelection(
       settings,
       projection.thread.projectId,
       failedRun.modelSelection,
+      {
+        isLaneThread,
+        ...(failedRun.taskClass === undefined ? {} : { taskClass: failedRun.taskClass }),
+        ...fallbackContext,
+      },
     );
     if (fallbackSelection === null) {
       return false;
@@ -13342,6 +13369,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       text: "Continue where you left off.",
       attachments: [],
       modelSelection: fallbackSelection,
+      ...(failedRun.role === undefined ? {} : { role: failedRun.role }),
+      ...(failedRun.taskClass === undefined ? {} : { taskClass: failedRun.taskClass }),
       dispatchMode: { type: "start_immediately" },
       createdBy: "agent",
       creationSource: "server",

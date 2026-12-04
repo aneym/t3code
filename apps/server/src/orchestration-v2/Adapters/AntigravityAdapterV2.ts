@@ -7,9 +7,11 @@ import {
   type ProviderSetupError,
 } from "@t3tools/contracts";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
 import * as Semaphore from "effect/Semaphore";
@@ -48,6 +50,8 @@ import {
   type AcpAdapterV2RuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
 import { sessionModelStateFromInitialize } from "@t3tools/provider-acp/server/runtimeModel";
+import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import { withT3ThreadEnvironment } from "./T3ThreadEnvironment.ts";
 
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
 const ANTIGRAVITY_GEMINI_DEFAULT_CONTEXT_WINDOW = 1_000_000;
@@ -138,6 +142,7 @@ export interface AntigravityAdapterV2Options {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
   readonly userHome?: string;
   readonly environment?: NodeJS.ProcessEnv;
+  readonly environmentId?: string;
 }
 
 /** Native subagent tools report no child session ids. */
@@ -183,11 +188,26 @@ export function makeAntigravityAcpAdapterFlavor(
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
     function* (input: AcpAdapterV2RuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
+      const threadId = input.threadId ?? (yield* AgentScopeThreadId);
+      const baseEnvironment: NodeJS.ProcessEnv = {
+        ...options.environment,
+        ...input.processEnvironment,
+      };
+      const runtimeEnvironment =
+        threadId !== undefined && threadId.length > 0
+          ? withT3ThreadEnvironment(
+              baseEnvironment,
+              threadId,
+              options.environmentId,
+              input.taskClass === undefined ? undefined : { taskClass: input.taskClass },
+            )
+          : input.processEnvironment;
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
           options.makeRuntime({
             ...input,
+            ...(runtimeEnvironment === undefined ? {} : { processEnvironment: runtimeEnvironment }),
             clientFileReads: true,
             additionalDirectories: [options.host.paths.attachmentsDir],
           }),
@@ -345,6 +365,14 @@ export function makeAntigravityAcpAdapterFlavor(
 export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(function* (
   options: AntigravityAdapterV2Options,
 ) {
+  const environmentIdentity = yield* Effect.serviceOption(
+    ServerEnvironment.ServerEnvironmentIdentity,
+  );
+  const environmentId =
+    options.environmentId ??
+    (Option.isSome(environmentIdentity)
+      ? yield* environmentIdentity.value.getEnvironmentId
+      : undefined);
   const services: AntigravityFlavorServices = {
     crypto: yield* Crypto.Crypto,
     fileSystem: yield* FileSystem.FileSystem,
@@ -353,7 +381,11 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
   };
   return yield* makeAcpAdapterV2({
     instanceId: options.instanceId,
-    flavor: makeAntigravityAcpAdapterFlavor({ ...options, ...services }),
+    flavor: makeAntigravityAcpAdapterFlavor({
+      ...options,
+      ...(environmentId === undefined ? {} : { environmentId }),
+      ...services,
+    }),
     selfInvocation: options.selfInvocation,
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
     ...(options.continuationRequests === undefined

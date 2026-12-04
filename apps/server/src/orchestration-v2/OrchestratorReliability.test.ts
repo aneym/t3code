@@ -18,7 +18,9 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
@@ -39,7 +41,9 @@ import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderTurnStartServiceTestkit from "./ProviderTurnStartService.testkit.ts";
 import {
+  isCodexPoolHealthy,
   isQuotaFallbackMessageId,
+  loadQuotaFallbackContext,
   QUOTA_FALLBACK_MESSAGE_PREFIX,
   resolveQuotaFallbackModelSelection,
 } from "./QuotaFallback.ts";
@@ -137,6 +141,7 @@ describe("RunStopReason", () => {
 describe("QuotaFallback", () => {
   const projectId = ProjectId.make("project:quota-fallback");
   const agyInstanceId = ProviderInstanceId.make("antigravity-default");
+  const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
   const codexInstanceId = ProviderInstanceId.make("codex-default");
   const baseSettings = {
     fallbackModelSelection: null,
@@ -145,6 +150,11 @@ describe("QuotaFallback", () => {
         driver: "antigravity",
         enabled: true,
         label: "Antigravity",
+      },
+      [claudeInstanceId]: {
+        driver: "claudeAgent",
+        enabled: true,
+        label: "Claude",
       },
       [codexInstanceId]: {
         driver: "codex",
@@ -155,7 +165,7 @@ describe("QuotaFallback", () => {
     projectSettingsOverrides: {},
   } as unknown as ServerSettings;
 
-  it("prefers an enabled configured fallbackModelSelection", () => {
+  it("prefers an enabled configured fallbackModelSelection when pool health allows it", () => {
     const configured: ModelSelection = {
       instanceId: codexInstanceId,
       model: "gpt-5.4",
@@ -169,18 +179,296 @@ describe("QuotaFallback", () => {
     assert.deepEqual(resolved, configured);
   });
 
-  it("falls back from antigravity to codex sol-latest high when no explicit fallback is set", () => {
-    const resolved = resolveQuotaFallbackModelSelection(baseSettings, projectId, {
-      instanceId: agyInstanceId,
-      model: "gemini-4-neon",
-      options: [],
+  it("never routes null fallbackModelSelection into a 0-seat or unknown-health Codex pool", () => {
+    const settingsWithoutClaude = {
+      ...baseSettings,
+      providerInstances: {
+        [agyInstanceId]: baseSettings.providerInstances[agyInstanceId],
+        [codexInstanceId]: baseSettings.providerInstances[codexInstanceId],
+      },
+    } as unknown as ServerSettings;
+    assert.isNull(
+      resolveQuotaFallbackModelSelection(settingsWithoutClaude, projectId, {
+        instanceId: agyInstanceId,
+        model: "gemini-4-neon",
+        options: [],
+      }),
+    );
+    assert.isNull(
+      resolveQuotaFallbackModelSelection(
+        settingsWithoutClaude,
+        projectId,
+        { instanceId: agyInstanceId, model: "gemini-4-neon", options: [] },
+        {
+          poolHealth: {
+            codex: {
+              usableSeats: 0,
+              usableSeatsUnderFiveHourCap: 0,
+              fiveHourUsedPct: 100,
+              failRate24h: 0.25,
+            },
+          },
+        },
+      ),
+    );
+  });
+
+  it("falls back safely to Claude Fable 5.2 when chain file is absent and Codex is unhealthy", () => {
+    const laneFallback = resolveQuotaFallbackModelSelection(
+      baseSettings,
+      projectId,
+      { instanceId: agyInstanceId, model: "gemini-4-neon", options: [] },
+      {
+        isLaneThread: true,
+        poolHealth: {
+          codex: { usableSeats: 0, fiveHourUsedPct: 100, failRate24h: 0.2 },
+          claude: { usableSeats: 4 },
+        },
+      },
+    );
+    assert.deepEqual(laneFallback, {
+      instanceId: claudeInstanceId,
+      model: "claude-fable-5-2",
+      options: [
+        { id: "effort", value: "medium" },
+        { id: "fastMode", value: false },
+      ],
     });
-    assert.deepEqual(resolved, {
-      instanceId: codexInstanceId,
-      model: "sol-latest",
-      options: [{ id: "reasoningEffort", value: "high" }],
+
+    const userFallback = resolveQuotaFallbackModelSelection(
+      baseSettings,
+      projectId,
+      { instanceId: agyInstanceId, model: "gemini-4-neon", options: [] },
+      {
+        isLaneThread: false,
+        poolHealth: {
+          codex: { usableSeats: 0, fiveHourUsedPct: 100, failRate24h: 0.2 },
+          claude: { usableSeats: 4 },
+        },
+      },
+    );
+    assert.deepEqual(userFallback, {
+      instanceId: claudeInstanceId,
+      model: "claude-fable-5-2",
+      options: [
+        { id: "effort", value: "high" },
+        { id: "fastMode", value: false },
+      ],
     });
   });
+
+  it("reads compiled model-fallback-chain laneChain vs chain and enforces Codex health gate", () => {
+    const chainConfig = {
+      chain: [
+        {
+          target: false,
+          modelSelection: {
+            instanceId: agyInstanceId,
+            model: "gemini-4-neon",
+            options: [{ id: "thought_level", value: "medium" }],
+          },
+        },
+        {
+          modelSelection: {
+            instanceId: codexInstanceId,
+            model: "sol-latest",
+            options: [{ id: "reasoningEffort", value: "high" }],
+          },
+        },
+        {
+          modelSelection: {
+            instanceId: claudeInstanceId,
+            model: "claude-fable-5-2",
+            options: [
+              { id: "effort", value: "high" },
+              { id: "fastMode", value: false },
+            ],
+          },
+        },
+      ],
+      laneChain: [
+        {
+          modelSelection: {
+            instanceId: claudeInstanceId,
+            model: "claude-fable-5-2",
+            options: [
+              { id: "effort", value: "medium" },
+              { id: "fastMode", value: false },
+            ],
+          },
+        },
+      ],
+    };
+
+    // Unhealthy Codex (<2 seats) skips Codex entry and picks Claude Fable 5.2.
+    assert.deepEqual(
+      resolveQuotaFallbackModelSelection(
+        baseSettings,
+        projectId,
+        { instanceId: agyInstanceId, model: "gemini-4-neon", options: [] },
+        {
+          isLaneThread: false,
+          fallbackChain: chainConfig,
+          poolHealth: {
+            codex: { usableSeats: 1, fiveHourUsedPct: 40, failRate24h: 0.01 },
+            claude: { usableSeats: 3 },
+          },
+        },
+      ),
+      chainConfig.chain[2]!.modelSelection,
+    );
+
+    // Healthy Codex (>=2 seats under 85% 5h cap and <5% 24h fail rate) is allowed.
+    assert.isTrue(
+      isCodexPoolHealthy({
+        usableSeats: 3,
+        usableSeatsUnderFiveHourCap: 2,
+        fiveHourUsedPct: 50,
+        failRate24h: 0.02,
+      }),
+    );
+    assert.isFalse(
+      isCodexPoolHealthy({
+        usableSeats: 3,
+        usableSeatsUnderFiveHourCap: 2,
+        fiveHourUsedPct: 85,
+        failRate24h: 0.02,
+      }),
+    );
+    assert.isFalse(
+      isCodexPoolHealthy({
+        usableSeats: 3,
+        usableSeatsUnderFiveHourCap: 2,
+        fiveHourUsedPct: 40,
+        failRate24h: 0.05,
+      }),
+    );
+    assert.deepEqual(
+      resolveQuotaFallbackModelSelection(
+        baseSettings,
+        projectId,
+        { instanceId: agyInstanceId, model: "gemini-4-neon", options: [] },
+        {
+          isLaneThread: false,
+          fallbackChain: chainConfig,
+          poolHealth: {
+            codex: {
+              usableSeats: 2,
+              usableSeatsUnderFiveHourCap: 2,
+              fiveHourUsedPct: 45,
+              failRate24h: 0.02,
+            },
+          },
+        },
+      ),
+      chainConfig.chain[1]!.modelSelection,
+    );
+
+    // Lane threads follow laneChain.
+    assert.deepEqual(
+      resolveQuotaFallbackModelSelection(
+        baseSettings,
+        projectId,
+        { instanceId: agyInstanceId, model: "gemini-4-neon", options: [] },
+        {
+          isLaneThread: true,
+          fallbackChain: chainConfig,
+          poolHealth: {
+            codex: {
+              usableSeats: 3,
+              usableSeatsUnderFiveHourCap: 3,
+              fiveHourUsedPct: 20,
+              failRate24h: 0.01,
+            },
+            claude: { usableSeats: 3 },
+          },
+        },
+      ),
+      chainConfig.laneChain[0]!.modelSelection,
+    );
+  });
+
+  it("keeps visual taskClass fallback strictly within Claude", () => {
+    const resolved = resolveQuotaFallbackModelSelection(
+      baseSettings,
+      projectId,
+      {
+        instanceId: claudeInstanceId,
+        model: "claude-fable-5-2",
+        options: [
+          { id: "effort", value: "high" },
+          { id: "fastMode", value: false },
+        ],
+      },
+      {
+        taskClass: "visual_ui",
+        poolHealth: {
+          claude: { usableSeats: 2 },
+          gemini: { usableNow: true },
+          codex: {
+            usableSeats: 4,
+            usableSeatsUnderFiveHourCap: 4,
+            fiveHourUsedPct: 10,
+            failRate24h: 0,
+          },
+        },
+      },
+    );
+    assert.deepEqual(resolved, {
+      instanceId: claudeInstanceId,
+      model: "claude-opus-5-5",
+      options: [
+        { id: "effort", value: "high" },
+        { id: "fastMode", value: false },
+      ],
+    });
+  });
+
+  it.effect("loads model-fallback-chain.json and Agent LB pool health exports cleanly", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-quota-fallback-" });
+      const stateDir = path.join(dir, "state");
+      const exportDir = path.join(dir, "exports");
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      yield* fs.makeDirectory(exportDir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(stateDir, "model-fallback-chain.json"),
+        JSON.stringify({
+          laneChain: [
+            {
+              modelSelection: {
+                instanceId: "claudeAgent",
+                model: "claude-fable-5-2",
+                options: [
+                  { id: "effort", value: "medium" },
+                  { id: "fastMode", value: false },
+                ],
+              },
+            },
+          ],
+        }),
+      );
+      yield* fs.writeFileString(
+        path.join(exportDir, "codex.json"),
+        JSON.stringify({ plans: [{ status: "quota_exhausted", five_hour_used_pct: 100 }] }),
+      );
+      yield* fs.writeFileString(
+        path.join(exportDir, "headroom.json"),
+        JSON.stringify({ pool_summary: { usable_now: ["seat-1", "seat-2"] } }),
+      );
+      yield* fs.writeFileString(
+        path.join(exportDir, "gemini.json"),
+        JSON.stringify({ plans: [{ usable_now: true }] }),
+      );
+      const loaded = yield* loadQuotaFallbackContext({ stateDir, agentLbExportDir: exportDir });
+      assert.equal(loaded.fallbackChain?.laneChain?.length, 1);
+      assert.equal(loaded.poolHealth.codex?.usableSeats, 0);
+      assert.equal(loaded.poolHealth.claude?.usableSeats, 2);
+      assert.equal(loaded.poolHealth.gemini?.usableNow, true);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 
   it("returns null when already on the fallback selection and flags fallback message IDs", () => {
     const codexSelection: ModelSelection = {
@@ -197,6 +485,39 @@ describe("QuotaFallback", () => {
     );
     assert.isTrue(isQuotaFallbackMessageId(`${QUOTA_FALLBACK_MESSAGE_PREFIX}run:1`));
     assert.isFalse(isQuotaFallbackMessageId("message:regular"));
+  });
+
+  it("preserves role and taskClass in preserveRunRecordedFields", () => {
+    const now = DateTime.makeUnsafe("2026-12-04T18:00:00.000Z");
+    const existing = {
+      id: RunId.make("run:recorded-fields"),
+      threadId: ThreadId.make("thread:recorded-fields"),
+      ordinal: 1,
+      providerInstanceId: agyInstanceId,
+      modelSelection: { instanceId: agyInstanceId, model: "gemini-4-neon" },
+      providerThreadId: null,
+      userMessageId: MessageId.make("msg:recorded-fields"),
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: "running",
+      requestedAt: now,
+      startedAt: now,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+      role: "review",
+      taskClass: "review_judge",
+    } as OrchestrationV2Run;
+    const next = {
+      ...existing,
+      status: "completed",
+      completedAt: now,
+      role: undefined,
+      taskClass: undefined,
+    } as OrchestrationV2Run;
+    const merged = preserveRunRecordedFields(existing, next);
+    assert.equal(merged.role, "review");
+    assert.equal(merged.taskClass, "review_judge");
   });
 });
 

@@ -40,6 +40,7 @@ import {
   makeAntigravityAcpAdapterFlavor,
   makeAntigravityAdapterV2,
 } from "./AntigravityAdapterV2.ts";
+import { mergeCustomHeaders, withT3ThreadEnvironment } from "./T3ThreadEnvironment.ts";
 
 const flavor = makeAntigravityAcpAdapterFlavor({
   instanceId: ProviderInstanceId.make("antigravity-test"),
@@ -1197,6 +1198,95 @@ describe("AntigravityAdapterV2 subagent reads", () => {
         ) {
           assert.equal(rawUnclosedTool.turnItem.status, "completed");
         }
+      }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  it("propagates T3 thread env vars and x-agent-lb headers cleanly", () => {
+    const env = withT3ThreadEnvironment(
+      {
+        ANTHROPIC_CUSTOM_HEADERS: "x-agent-lb-seat: seat-1\nx-agent-lb-thread: stale-thread",
+      },
+      "thread:delegated-task:abc",
+      "env:ax102",
+      { taskClass: "visual_ui" },
+    );
+    assert.equal(env.T3_THREAD_ID, "thread:delegated-task:abc");
+    assert.equal(env.T3_ENVIRONMENT_ID, "env:ax102");
+    assert.equal(env.T3_TASK_CLASS, "visual_ui");
+    assert.equal(env.AGENT_LB_THREAD, "thread:delegated-task:abc");
+    assert.equal(env.AGENT_LB_INTENT, "visual_ui");
+    assert.equal(
+      env.ANTHROPIC_CUSTOM_HEADERS,
+      "x-agent-lb-seat: seat-1\nx-agent-lb-thread: thread:delegated-task:abc\nx-agent-lb-intent: visual_ui",
+    );
+    assert.equal(
+      mergeCustomHeaders("x-existing: 1", { "x-agent-lb-intent": "bad value\nwith space" }),
+      "x-existing: 1",
+    );
+  });
+
+  it.effect(
+    "wires withT3ThreadEnvironment into AntigravityAdapterV2 makeRuntime processEnvironment",
+    () =>
+      Effect.gen(function* () {
+        let capturedEnvironment: NodeJS.ProcessEnv | undefined;
+        const stubRuntime = {
+          start: () => Effect.die("unused"),
+          prompt: () => Effect.die("unused"),
+          cancel: () => Effect.void,
+          setConfigOption: () => Effect.die("unused"),
+          setSessionMode: () => Effect.die("unused"),
+          handleSessionUpdate: () => Effect.void,
+          handleRequestPermission: () => Effect.void,
+          handleReadTextFile: () => Effect.void,
+          events: Stream.empty,
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+
+        const testFlavor = makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("gemini"),
+          crypto: yield* Crypto.Crypto,
+          fileSystem: yield* FileSystem.FileSystem,
+          path: yield* Path.Path,
+          host: yield* ProviderHost.ProviderHost,
+          selfInvocation: yield* resolveSelfInvocation(),
+          environment: { ANTHROPIC_CUSTOM_HEADERS: "x-agent-lb-seat: neon-1" },
+          environmentId: "env:ax102",
+          makeRuntime: (runtimeInput) => {
+            capturedEnvironment = runtimeInput.processEnvironment;
+            return Effect.succeed(stubRuntime);
+          },
+          withProcess: (_stop, task) => task,
+          // @effect-diagnostics-next-line effectSucceedWithVoid:off - This optional result requires undefined, not the wider void type.
+          defaultModel: Effect.succeed(undefined),
+        });
+
+        yield* testFlavor.makeRuntime({
+          cwd: process.cwd(),
+          threadId: ThreadId.make("thread:antigravity-env-check"),
+          taskClass: "research",
+          runtimePolicy: {
+            cwd: process.cwd(),
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          },
+          mcpServers: [],
+          clientCapabilities: {},
+          clientInfo: { name: "t3-test", version: "0.0.0" },
+          protocolLogging: {},
+          onTermination: () => Effect.void,
+          processEnvironment: { T3_ACP_MCP_NODE: "/usr/bin/node" },
+        });
+
+        assert.equal(capturedEnvironment?.T3_THREAD_ID, "thread:antigravity-env-check");
+        assert.equal(capturedEnvironment?.T3_ENVIRONMENT_ID, "env:ax102");
+        assert.equal(capturedEnvironment?.T3_TASK_CLASS, "research");
+        assert.equal(capturedEnvironment?.AGENT_LB_THREAD, "thread:antigravity-env-check");
+        assert.equal(capturedEnvironment?.AGENT_LB_INTENT, "research");
+        assert.equal(capturedEnvironment?.T3_ACP_MCP_NODE, "/usr/bin/node");
+        assert.equal(
+          capturedEnvironment?.ANTHROPIC_CUSTOM_HEADERS,
+          "x-agent-lb-seat: neon-1\nx-agent-lb-thread: thread:antigravity-env-check\nx-agent-lb-intent: research",
+        );
       }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 });
