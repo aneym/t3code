@@ -81,6 +81,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
         ...run,
         status: "cancelled",
         cancellationReason: "user_interrupt",
+        stopReason: "thread_deleted",
         queuePosition: null,
         completedAt: now,
       },

@@ -1,0 +1,613 @@
+import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import {
+  CommandId,
+  EventId,
+  MessageId,
+  type ModelSelection,
+  NodeId,
+  type OrchestrationV2Run,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RunId,
+  type ServerSettings,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+
+import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ServerSettingsService from "../serverSettings.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as EventSink from "./EventSink.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProviderTurnStartServiceTestkit from "./ProviderTurnStartService.testkit.ts";
+import {
+  isQuotaFallbackMessageId,
+  QUOTA_FALLBACK_MESSAGE_PREFIX,
+  resolveQuotaFallbackModelSelection,
+} from "./QuotaFallback.ts";
+import { preserveRunRecordedFields } from "./RecordedRunFields.ts";
+import {
+  classifyFailureStopReason,
+  classifyInterruptStopReason,
+  isQuotaErrorText,
+} from "./RunStopReason.ts";
+import * as RuntimeLayer from "./runtimeLayer.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+
+describe("RunStopReason", () => {
+  it("classifies interrupt reasons into structured stopReason values", () => {
+    assert.equal(classifyInterruptStopReason("server_restart"), "server_restart");
+    assert.equal(classifyInterruptStopReason("Cancelled by user"), "user_cancel");
+    assert.equal(classifyInterruptStopReason("Task cancelled by parent"), "task_cancel");
+    assert.equal(classifyInterruptStopReason("Run timed out after 300s"), "timeout");
+    assert.equal(classifyInterruptStopReason("quota exceeded 429"), "quota_exceeded");
+    assert.equal(classifyInterruptStopReason("Replacing unaccepted run"), "steer_replace");
+    assert.equal(classifyInterruptStopReason("Thread archived"), "thread_archived");
+    assert.equal(classifyInterruptStopReason("Thread deleted"), "thread_deleted");
+    assert.equal(
+      classifyInterruptStopReason("Workspace preparation failed"),
+      "workspace_preparation_failed",
+    );
+    assert.equal(classifyInterruptStopReason("Provider interrupted turn"), "provider_interrupt");
+    assert.equal(classifyInterruptStopReason(undefined, "user_cancel"), "user_cancel");
+  });
+
+  it("classifies provider failures and quota errors", () => {
+    assert.isTrue(isQuotaErrorText("RESOURCE_EXHAUSTED: quota exceeded"));
+    assert.isTrue(isQuotaErrorText("HTTP 429 rate limit exceeded"));
+    assert.isFalse(isQuotaErrorText("Connection reset by peer"));
+    assert.equal(
+      classifyFailureStopReason({ class: "usage_limit", code: null, message: "Quota exhausted" }),
+      "quota_exceeded",
+    );
+    assert.equal(
+      classifyFailureStopReason({
+        class: "provider_error",
+        code: "429",
+        message: "429 too many requests",
+      }),
+      "quota_exceeded",
+    );
+    assert.equal(
+      classifyFailureStopReason({
+        class: "transport_error",
+        code: null,
+        message: "Request timed out",
+      }),
+      "timeout",
+    );
+    assert.equal(
+      classifyFailureStopReason({
+        class: "provider_error",
+        code: null,
+        message: "Process exited with code 1",
+      }),
+      "provider_error",
+    );
+    assert.equal(classifyFailureStopReason(undefined), "provider_error");
+  });
+
+  it("preserves stopReason across subsequent run updates", () => {
+    const now = DateTime.makeUnsafe(0);
+    const current: OrchestrationV2Run = {
+      id: RunId.make("run:stop-reason-preserve"),
+      threadId: ThreadId.make("thread:stop-reason-preserve"),
+      ordinal: 1,
+      providerInstanceId: defaultInstanceId,
+      modelSelection: defaultModelSelection,
+      userMessageId: MessageId.make("message:stop-reason-preserve"),
+      rootNodeId: NodeId.make("node:stop-reason-preserve"),
+      providerThreadId: null,
+      activeAttemptId: null,
+      status: "interrupted",
+      cancellationReason: "user_interrupt",
+      stopReason: "timeout",
+      requestedAt: now,
+      startedAt: now,
+      completedAt: now,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    const next: OrchestrationV2Run = {
+      ...current,
+      stopReason: undefined,
+    };
+    assert.equal(preserveRunRecordedFields(current, next).stopReason, "timeout");
+  });
+});
+
+describe("QuotaFallback", () => {
+  const projectId = ProjectId.make("project:quota-fallback");
+  const agyInstanceId = ProviderInstanceId.make("antigravity-default");
+  const codexInstanceId = ProviderInstanceId.make("codex-default");
+  const baseSettings = {
+    fallbackModelSelection: null,
+    providerInstances: {
+      [agyInstanceId]: {
+        driver: "antigravity",
+        enabled: true,
+        label: "Antigravity",
+      },
+      [codexInstanceId]: {
+        driver: "codex",
+        enabled: true,
+        label: "Codex",
+      },
+    },
+    projectSettingsOverrides: {},
+  } as unknown as ServerSettings;
+
+  it("prefers an enabled configured fallbackModelSelection", () => {
+    const configured: ModelSelection = {
+      instanceId: codexInstanceId,
+      model: "gpt-5.4",
+      options: [],
+    };
+    const resolved = resolveQuotaFallbackModelSelection(
+      { ...baseSettings, fallbackModelSelection: configured },
+      projectId,
+      { instanceId: agyInstanceId, model: "gemini-4-neon", options: [] },
+    );
+    assert.deepEqual(resolved, configured);
+  });
+
+  it("falls back from antigravity to codex sol-latest high when no explicit fallback is set", () => {
+    const resolved = resolveQuotaFallbackModelSelection(baseSettings, projectId, {
+      instanceId: agyInstanceId,
+      model: "gemini-4-neon",
+      options: [],
+    });
+    assert.deepEqual(resolved, {
+      instanceId: codexInstanceId,
+      model: "sol-latest",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+  });
+
+  it("returns null when already on the fallback selection and flags fallback message IDs", () => {
+    const codexSelection: ModelSelection = {
+      instanceId: codexInstanceId,
+      model: "sol-latest",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    };
+    assert.isNull(
+      resolveQuotaFallbackModelSelection(
+        { ...baseSettings, fallbackModelSelection: codexSelection },
+        projectId,
+        codexSelection,
+      ),
+    );
+    assert.isTrue(isQuotaFallbackMessageId(`${QUOTA_FALLBACK_MESSAGE_PREFIX}run:1`));
+    assert.isFalse(isQuotaFallbackMessageId("message:regular"));
+  });
+});
+
+const driver = ProviderDriverKind.make("codex");
+const defaultInstanceId = ProviderInstanceId.make("codex");
+const defaultModelSelection = {
+  instanceId: defaultInstanceId,
+  model: "gpt-5.4",
+} satisfies ModelSelection;
+
+const layerPlatformTest = Layer.merge(
+  NodeServices.layer,
+  Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+    resolveLink: () => Effect.die("unused title link"),
+  }),
+);
+
+const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
+  prefix: "t3-orchestrator-reliability-",
+});
+
+const layerCheckpointStoreTest = CheckpointStore.layer.pipe(
+  Layer.provide(
+    VcsDriverRegistry.layer.pipe(
+      Layer.provide(VcsProcess.layer),
+      Layer.provide(layerServerConfig),
+      Layer.provide(layerPlatformTest),
+    ),
+  ),
+);
+
+const orchestrationAdapter = {
+  instanceId: defaultInstanceId,
+  driver,
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+  openSession: () => Effect.die("sessions are not used by reliability tests"),
+} as ProviderAdapter.ProviderAdapterV2["Service"];
+
+const providerInstance = {
+  instanceId: defaultInstanceId,
+  driverKind: driver,
+  continuationIdentity: {
+    driverKind: driver,
+    continuationKey: "codex:reliability-test",
+  },
+  displayName: "Codex test",
+  enabled: true,
+  snapshot: { getSnapshot: Effect.succeed({}) } as unknown as ProviderInstance["snapshot"],
+  orchestrationAdapter,
+  textGeneration: {} as ProviderInstance["textGeneration"],
+} satisfies ProviderInstance;
+
+const layerReliabilityTest = Layer.mergeAll(
+  RuntimeLayer.layer,
+  RuntimeLayer.layerEventSink,
+  ThreadCommandExecutor.layer,
+).pipe(
+  Layer.provideMerge(RuntimeLayer.layerProjectService),
+  Layer.provide(
+    Layer.mock(WorkspacePaths.WorkspacePaths)({
+      normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot),
+    }),
+  ),
+  Layer.provide(ProviderTurnStartServiceTestkit.layer),
+  Layer.provide(
+    Layer.succeed(ProjectEnrichmentService.ProjectEnrichmentService, {
+      peek: () =>
+        Effect.succeed({
+          repositoryIdentity: null,
+          faviconPath: null,
+          repositoryIdentityResolved: false,
+        }),
+      request: () => Effect.void,
+      readRepositoryIdentity: () => Effect.succeed(null),
+      getAvailable: () =>
+        Effect.succeed({
+          repositoryIdentity: null,
+          faviconPath: null,
+          repositoryIdentityResolved: false,
+        }),
+      invalidate: () => Effect.void,
+      subscribeChanges: Effect.never,
+    }),
+  ),
+  Layer.provide(McpSessionRegistryTestkit.layer),
+  Layer.provide(McpProviderSessions.layer),
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provide(layerCheckpointStoreTest),
+  Layer.provide(layerServerConfig),
+  Layer.provide(ServerSettingsService.layerTest()),
+  Layer.provide(
+    Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+      getInstance: (instanceId) =>
+        Effect.succeed(instanceId === providerInstance.instanceId ? providerInstance : undefined),
+      listInstances: Effect.succeed([providerInstance]),
+      listUnavailable: Effect.succeed([]),
+      streamChanges: Stream.empty,
+      subscribeChanges: Effect.never,
+    }),
+  ),
+  Layer.provide(layerPlatformTest),
+);
+
+it.layer(layerReliabilityTest)("orchestrator reliability guards", (it) => {
+  it.effect("delivers a completed app_owned child to the rolled-over continuation parent run", () =>
+    Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const projectId = ProjectId.make("project:rollover-delivery");
+      const parentThreadId = ThreadId.make("thread:rollover-parent");
+      const childThreadId = ThreadId.make("thread:rollover-child");
+      const stoppedParentRunId = RunId.make("run:rollover-parent-1");
+      const continuationParentRunId = RunId.make("run:rollover-parent-2");
+      const childRunId = RunId.make("run:rollover-child-1");
+      const parentRootNodeId = NodeId.make("node:rollover-parent-root");
+      const childTaskId = NodeId.make("node:rollover-child-task");
+      const childRootNodeId = NodeId.make("node:rollover-child-root");
+
+      yield* projects.create({
+        commandId: CommandId.make("cmd:rollover-project"),
+        projectId,
+        title: "Rollover delivery",
+        workspaceRoot: "/workspace/rollover-delivery",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("cmd:rollover-parent-thread"),
+        threadId: parentThreadId,
+        projectId,
+        title: "Parent",
+        modelSelection: defaultModelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("ev:rollover-child-thread"),
+            type: "thread.created",
+            threadId: childThreadId,
+            occurredAt: now,
+            payload: {
+              createdBy: "agent",
+              creationSource: "server",
+              id: childThreadId,
+              projectId,
+              title: "Child",
+              providerInstanceId: defaultInstanceId,
+              modelSelection: defaultModelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId,
+                relationshipToParent: "subagent",
+                rootThreadId: parentThreadId,
+              },
+              forkedFrom: { type: "node", nodeId: childTaskId },
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          },
+          {
+            id: EventId.make("ev:parent-run-1"),
+            type: "run.updated",
+            threadId: parentThreadId,
+            runId: stoppedParentRunId,
+            nodeId: parentRootNodeId,
+            providerInstanceId: defaultInstanceId,
+            occurredAt: now,
+            payload: {
+              id: stoppedParentRunId,
+              threadId: parentThreadId,
+              ordinal: 1,
+              providerInstanceId: defaultInstanceId,
+              modelSelection: defaultModelSelection,
+              userMessageId: MessageId.make("msg:parent-1"),
+              rootNodeId: parentRootNodeId,
+              providerThreadId: null,
+              activeAttemptId: null,
+              status: "cancelled",
+              cancellationReason: "server_restart",
+              stopReason: "server_restart",
+              delegatedCompletion: {
+                disposition: "stopped",
+                nextGeneration: 1,
+                delivery: null,
+              },
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+          {
+            id: EventId.make("ev:parent-run-2"),
+            type: "run.updated",
+            threadId: parentThreadId,
+            runId: continuationParentRunId,
+            nodeId: parentRootNodeId,
+            providerInstanceId: defaultInstanceId,
+            occurredAt: now,
+            payload: {
+              id: continuationParentRunId,
+              threadId: parentThreadId,
+              ordinal: 2,
+              providerInstanceId: defaultInstanceId,
+              modelSelection: defaultModelSelection,
+              userMessageId: MessageId.make("msg:parent-2"),
+              rootNodeId: parentRootNodeId,
+              providerThreadId: null,
+              activeAttemptId: null,
+              status: "completed",
+              restartContinuationOfRunId: stoppedParentRunId,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+          {
+            id: EventId.make("ev:parent-subagent"),
+            type: "subagent.updated",
+            threadId: parentThreadId,
+            runId: stoppedParentRunId,
+            nodeId: childTaskId,
+            driver,
+            providerInstanceId: defaultInstanceId,
+            occurredAt: now,
+            payload: {
+              id: childTaskId,
+              threadId: parentThreadId,
+              runId: stoppedParentRunId,
+              parentNodeId: parentRootNodeId,
+              origin: "app_owned",
+              createdBy: "agent",
+              driver,
+              providerInstanceId: defaultInstanceId,
+              providerThreadId: null,
+              childThreadId,
+              nativeTaskRef: null,
+              title: "Worker",
+              model: null,
+              prompt: "Do work",
+              status: "running",
+              completionWake: "always",
+              completionDelivery: { state: "pending", observedByRunId: null },
+              result: null,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make("ev:child-run-completed"),
+            type: "run.updated",
+            threadId: childThreadId,
+            runId: childRunId,
+            nodeId: childRootNodeId,
+            providerInstanceId: defaultInstanceId,
+            occurredAt: now,
+            payload: {
+              id: childRunId,
+              threadId: childThreadId,
+              ordinal: 1,
+              providerInstanceId: defaultInstanceId,
+              modelSelection: defaultModelSelection,
+              userMessageId: MessageId.make("msg:child-1"),
+              rootNodeId: childRootNodeId,
+              providerThreadId: null,
+              activeAttemptId: null,
+              status: "completed",
+              delegatedTaskId: childTaskId,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+        ],
+      });
+
+      yield* orchestrator.recoverDelegatedTasks;
+      const projection = yield* orchestrator.getThreadProjection(parentThreadId);
+      const task = projection.subagents.find((row) => row.id === childTaskId);
+      const continuationRun = projection.runs.find((row) => row.id === continuationParentRunId);
+
+      assert.equal(task?.status, "completed");
+      assert.equal(task?.completionDelivery?.state, "claimed");
+      assert.deepEqual(continuationRun?.delegatedCompletion?.delivery?.taskIds, [childTaskId]);
+    }),
+  );
+
+  it.effect("emits structured stopReason on queued-run.cancel", () =>
+    Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const projectId = ProjectId.make("project:stop-reason-cancel");
+      const threadId = ThreadId.make("thread:stop-reason-cancel");
+      const activeRunId = RunId.make("run:stop-reason-active");
+      const queuedRunId = RunId.make("run:stop-reason-queued");
+
+      yield* projects.create({
+        commandId: CommandId.make("cmd:stop-reason-project"),
+        projectId,
+        title: "Cancel test",
+        workspaceRoot: "/workspace/stop-reason-cancel",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("cmd:cancel-thread"),
+        threadId,
+        projectId,
+        title: "Cancel test",
+        modelSelection: defaultModelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("ev:cancel-active"),
+            type: "run.updated",
+            threadId,
+            runId: activeRunId,
+            nodeId: NodeId.make("node:cancel-active"),
+            providerInstanceId: defaultInstanceId,
+            occurredAt: now,
+            payload: {
+              id: activeRunId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId: defaultInstanceId,
+              modelSelection: defaultModelSelection,
+              userMessageId: MessageId.make("msg:cancel-active"),
+              rootNodeId: NodeId.make("node:cancel-active"),
+              providerThreadId: null,
+              activeAttemptId: null,
+              status: "running",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+          {
+            id: EventId.make("ev:cancel-queued"),
+            type: "run.updated",
+            threadId,
+            runId: queuedRunId,
+            nodeId: NodeId.make("node:cancel-queued"),
+            providerInstanceId: defaultInstanceId,
+            occurredAt: now,
+            payload: {
+              id: queuedRunId,
+              threadId,
+              ordinal: 2,
+              providerInstanceId: defaultInstanceId,
+              modelSelection: defaultModelSelection,
+              userMessageId: MessageId.make("msg:cancel-queued"),
+              rootNodeId: NodeId.make("node:cancel-queued"),
+              providerThreadId: null,
+              activeAttemptId: null,
+              status: "queued",
+              queuePosition: 1,
+              requestedAt: now,
+              startedAt: null,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+        ],
+      });
+
+      yield* orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make("cmd:cancel-queued"),
+        threadId,
+        runId: queuedRunId,
+      });
+
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const cancelled = projection.runs.find((row) => row.id === queuedRunId);
+      assert.equal(cancelled?.status, "cancelled");
+      assert.equal(cancelled?.stopReason, "user_cancel");
+    }),
+  );
+});

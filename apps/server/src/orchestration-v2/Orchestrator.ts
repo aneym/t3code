@@ -213,6 +213,12 @@ import {
   ThreadForkServiceV2,
 } from "./ThreadForkService.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
+import { classifyInterruptStopReason } from "./RunStopReason.ts";
+import {
+  isQuotaFallbackMessageId,
+  QUOTA_FALLBACK_MESSAGE_PREFIX,
+  resolveQuotaFallbackModelSelection,
+} from "./QuotaFallback.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -1098,11 +1104,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
       const providerThread =
-        parentRun.providerThreadId === null
+        (parentRun.providerThreadId === null
           ? undefined
           : projection.providerThreads.find(
               (candidate) => candidate.id === parentRun.providerThreadId,
-            );
+            )) ??
+        (projection.thread.activeProviderThreadId === null
+          ? undefined
+          : projection.providerThreads.find(
+              (candidate) => candidate.id === projection.thread.activeProviderThreadId,
+            ));
       if (providerThread === undefined) {
         return;
       }
@@ -1163,6 +1174,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: {
           ...input.run,
           status: "cancelled",
+          stopReason: "user_cancel",
           queuePosition: null,
           completedAt: input.now,
         },
@@ -3919,6 +3931,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...run,
             status: "cancelled",
             cancellationReason: "user_interrupt",
+            stopReason: "thread_archived",
             queuePosition: null,
             completedAt: now,
           },
@@ -9468,6 +9481,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...queuedRun,
         status: "cancelled",
         cancellationReason: "user_interrupt",
+        stopReason: "user_cancel",
         queuePosition: null,
         completedAt: now,
       },
@@ -9880,7 +9894,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* emitEvent({
       type: "run.updated",
       ...scope,
-      payload: { ...state.run, status: "failed", completedAt: now },
+      payload: {
+        ...state.run,
+        status: "failed",
+        stopReason: "workspace_preparation_failed",
+        completedAt: now,
+      },
     });
   });
 
@@ -10320,6 +10339,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
       });
     }
+    const interruptReason = yield* runInterruptReason(input.command, input.events, run.id);
     if (providerThread !== undefined) {
       yield* emitEvent({
         ...base,
@@ -10329,7 +10349,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           run,
           rootNode,
           providerThread,
-          reason: yield* runInterruptReason(input.command, input.events, run.id),
+          reason: interruptReason,
           completedAt: input.now,
         }),
       });
@@ -10342,6 +10362,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...runWithoutDelegatedCompletion,
         status: "interrupted",
         cancellationReason: "user_interrupt",
+        stopReason: classifyInterruptStopReason(interruptReason, "user_cancel"),
         completedAt: input.now,
       },
     });
@@ -10922,6 +10943,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (candidate) => candidate.id === run.userMessageId,
     );
     const completionCohortRunId = completionMessage?.delegatedCompletion?.parentRunId ?? run.id;
+    const isInternalRolloverInterrupt =
+      command.holdQueue !== true &&
+      classifyInterruptStopReason(command.reason, "user_cancel") === "steer_replace";
     const stopRemainingWork = () =>
       command.holdQueue === true
         ? holdStoppedThread({
@@ -10931,18 +10955,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cohortRunIds: [completionCohortRunId],
             now,
           })
-        : Effect.gen(function* () {
-            for (const parentRunId of new Set([completionCohortRunId, run.id])) {
-              yield* disposeDelegatedCompletionCohort({
-                command,
-                events,
-                projection: yield* getProjectionWithPendingEvents(command.threadId, events),
-                parentRunId,
-                disposition: "stopped",
-                now,
-              });
-            }
-          });
+        : isInternalRolloverInterrupt
+          ? Effect.void
+          : Effect.gen(function* () {
+              for (const parentRunId of new Set([completionCohortRunId, run.id])) {
+                yield* disposeDelegatedCompletionCohort({
+                  command,
+                  events,
+                  projection: yield* getProjectionWithPendingEvents(command.threadId, events),
+                  parentRunId,
+                  disposition: "stopped",
+                  now,
+                });
+              }
+            });
 
     const emitEvent = emit(events, command);
     const interruptRequestItem: OrchestrationV2TurnItem = {
@@ -11125,6 +11151,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...run,
           status: "interrupted",
           cancellationReason: "user_interrupt",
+          stopReason: classifyInterruptStopReason(command.reason, "user_cancel"),
           completedAt: now,
         },
       });
@@ -11771,6 +11798,55 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       awaitsRestartContinuation,
     ).pipe(Effect.map((pending) => pending.includes(true)));
 
+  const resolveDeliveryParentRun = (
+    parentProjection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+    parentRun: OrchestrationV2Run | undefined,
+    updatedTask: OrchestrationV2Subagent,
+  ): OrchestrationV2Run | undefined => {
+    if (parentProjection.thread.archivedAt !== null || parentProjection.thread.deletedAt !== null) {
+      return undefined;
+    }
+    const isOpenCohort = (candidate: OrchestrationV2Run) =>
+      candidate.delegatedCompletion === undefined ||
+      candidate.delegatedCompletion.disposition === "open";
+    if (parentRun !== undefined) {
+      if (isOpenCohort(parentRun)) {
+        return parentRun;
+      }
+      if (
+        updatedTask.status === "completed" &&
+        parentRun.delegatedCompletion?.disposition === "stopped"
+      ) {
+        let cursor: OrchestrationV2Run | undefined = parentRun;
+        const visited = new Set<RunId>([parentRun.id]);
+        while (cursor !== undefined) {
+          const next = parentProjection.runs.find(
+            (candidate) =>
+              candidate.restartContinuationOfRunId === cursor!.id && !visited.has(candidate.id),
+          );
+          if (next === undefined) break;
+          visited.add(next.id);
+          if (isOpenCohort(next)) {
+            return next;
+          }
+          cursor = next;
+        }
+      }
+      return undefined;
+    }
+    if (updatedTask.status !== "completed") {
+      return undefined;
+    }
+    return (
+      parentProjection.runs.findLast(
+        (candidate) => isLiveRun(candidate) && isOpenCohort(candidate),
+      ) ??
+      parentProjection.runs.findLast(
+        (candidate) => candidate.status !== "queued" && isOpenCohort(candidate),
+      )
+    );
+  };
+
   const planDelegatedCompletionDelivery = Effect.fn(
     "orchestrationV2.planDelegatedCompletionDelivery",
   )(function* (input: {
@@ -11796,13 +11872,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         offer: false,
       };
     }
-    const cohort = input.parentRun?.delegatedCompletion;
-    if (
-      input.parentRun === undefined ||
-      input.parentProjection.thread.archivedAt !== null ||
-      input.parentProjection.thread.deletedAt !== null ||
-      (cohort !== undefined && cohort.disposition !== "open")
-    ) {
+    const targetParentRun = resolveDeliveryParentRun(
+      input.parentProjection,
+      input.parentRun,
+      input.updatedTask,
+    );
+    const cohort = targetParentRun?.delegatedCompletion;
+    if (targetParentRun === undefined) {
       return {
         task: {
           ...input.updatedTask,
@@ -11819,7 +11895,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // settled_only relies on a blocking wait that ends with the spawning turn; later results need another delivery path.
     if (
       (input.task.completionWake ?? "settled_only") === "settled_only" &&
-      hasLiveRun({ runs: [input.parentRun] })
+      hasLiveRun({ runs: [targetParentRun] })
     ) {
       return {
         task: input.updatedTask,
@@ -11851,7 +11927,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             },
           },
           parentRun: {
-            ...input.parentRun,
+            ...targetParentRun,
             delegatedCompletion: nextCohort,
           },
           message:
@@ -11866,7 +11942,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ),
                   ),
                   delegatedCompletion: {
-                    parentRunId: input.parentRun.id,
+                    parentRunId: targetParentRun.id,
                     generation: delivery.generation,
                     taskIds,
                   },
@@ -11907,7 +11983,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         },
         parentRun: {
-          ...input.parentRun,
+          ...targetParentRun,
           delegatedCompletion: nextCohort,
         },
         message: undefined,
@@ -11918,10 +11994,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const generation = cohort?.nextGeneration ?? 1;
     const messageId = yield* mapDelegatedCompletionError(
       idAllocator.allocate.message({
-        threadId: input.parentRun.threadId,
+        threadId: targetParentRun.threadId,
         ordinal:
           (yield* mapDelegatedCompletionError(
-            projectionStore.getMessageCount(input.parentRun.threadId),
+            projectionStore.getMessageCount(targetParentRun.threadId),
           )) + 1,
       }),
     );
@@ -11943,7 +12019,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
       },
       parentRun: {
-        ...input.parentRun,
+        ...targetParentRun,
         delegatedCompletion: nextCohort,
       },
       message: undefined,
@@ -12387,7 +12463,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     for (const task of projection.subagents) {
       if (
         task.origin !== "app_owned" ||
-        task.runId !== parentRun.id ||
         !delivery.taskIds.includes(task.id) ||
         task.completionDelivery?.state !== "claimed"
       ) {
@@ -13210,6 +13285,70 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
   const dispatchWithReceipt = admittedCommands.dispatch;
 
+  const triggerQuotaFallback = Effect.fn("Orchestrator.triggerQuotaFallback")(function* (
+    threadId: ThreadId,
+    failedRun: OrchestrationV2Run,
+  ) {
+    if (
+      failedRun.status !== "failed" ||
+      failedRun.stopReason !== "quota_exceeded" ||
+      isQuotaFallbackMessageId(failedRun.userMessageId)
+    ) {
+      return false;
+    }
+    const projection = yield* projectionStore.getThreadRecords(threadId, [
+      "runs",
+      "runtimeRequests",
+    ]);
+    if (
+      projection.thread.archivedAt !== null ||
+      projection.thread.deletedAt !== null ||
+      projection.thread.settledOverride === "settled" ||
+      latestExecutedRun(projection.runs)?.id !== failedRun.id ||
+      projection.runs.some(
+        (candidate) =>
+          candidate.status === "queued" ||
+          candidate.status === "preparing" ||
+          candidate.status === "starting" ||
+          candidate.status === "running",
+      ) ||
+      projection.runtimeRequests.some((request) => request.status === "pending")
+    ) {
+      return false;
+    }
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+    const fallbackSelection = resolveQuotaFallbackModelSelection(
+      settings,
+      projection.thread.projectId,
+      failedRun.modelSelection,
+    );
+    if (fallbackSelection === null) {
+      return false;
+    }
+    const fallbackId = `${QUOTA_FALLBACK_MESSAGE_PREFIX}${failedRun.id}`;
+    yield* Effect.logWarning("orchestration-v2.quota-fallback.dispatching", {
+      threadId,
+      failedRunId: failedRun.id,
+      fromInstanceId: failedRun.modelSelection.instanceId,
+      fromModel: failedRun.modelSelection.model,
+      toInstanceId: fallbackSelection.instanceId,
+      toModel: fallbackSelection.model,
+    });
+    yield* dispatchWithReceiptEffect({
+      type: "message.dispatch",
+      commandId: CommandId.make(fallbackId),
+      messageId: MessageId.make(fallbackId),
+      threadId,
+      text: "Continue where you left off.",
+      attachments: [],
+      modelSelection: fallbackSelection,
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "server",
+    });
+    return true;
+  });
+
   const handleRunUpdate = Effect.fn("Orchestrator.handleRunUpdate")(
     function* (stored: OrchestrationV2StoredEvent) {
       if (stored.event.type !== "run.updated") return;
@@ -13219,6 +13358,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // while writing child events, so nesting parent inside child would invert the order.
       // The keyed semaphores are neither reentrant nor deadlock-aware.
       if (delegatedTaskTerminalStatus(run.status) !== null) {
+        if (run.status === "failed" && run.stopReason === "quota_exceeded") {
+          const fellBack = yield* threadDispatch
+            .withLock(threadId, triggerQuotaFallback(threadId, run))
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to dispatch immediate quota fallback", {
+                  threadId,
+                  runId: run.id,
+                  cause,
+                }).pipe(Effect.as(false)),
+              ),
+            );
+          if (fellBack) {
+            return;
+          }
+        }
         // Before the parent hears of the failure: a pending continuation keeps the task open.
         if (run.status === "failed" && run.restartContinuationOfRunId !== undefined) {
           yield* threadDispatch.withLock(threadId, retryContinuationStart(threadId, run.id)).pipe(

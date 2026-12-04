@@ -1267,7 +1267,7 @@ effectIt.effect("terminalizes a starting run when its provider session cannot op
 
     yield* harness.start;
 
-    expect(harness.open).toHaveBeenCalledOnce();
+    expect(harness.open).toHaveBeenCalledTimes(2);
     expect(harness.startRootRun).not.toHaveBeenCalled();
     expect(harness.writeIfRunCurrent).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1276,7 +1276,11 @@ effectIt.effect("terminalizes a starting run when its provider session cannot op
       }),
     );
     const projection = harness.projection();
-    expect(projection.runs.at(-1)).toMatchObject({ status: "failed", startedAt: null });
+    expect(projection.runs.at(-1)).toMatchObject({
+      status: "failed",
+      stopReason: "provider_error",
+      startedAt: null,
+    });
     expect(projection.attempts[0]).toMatchObject({ status: "failed", startedAt: null });
     expect(projection.nodes[0]).toMatchObject({ status: "failed", startedAt: null });
     expect(projection.turnItems).toMatchObject([
@@ -1392,7 +1396,8 @@ effectIt.effect("does not overwrite a run interrupted while its provider session
 
     yield* harness.start;
 
-    expect(harness.writeIfRunCurrent).toHaveBeenCalledOnce();
+    expect(harness.open).toHaveBeenCalledOnce();
+    expect(harness.writeIfRunCurrent).not.toHaveBeenCalled();
     expect(harness.startRootRun).not.toHaveBeenCalled();
     const projection = harness.projection();
     expect(projection.runs.at(-1)?.status).toBe("interrupted");

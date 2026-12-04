@@ -19,12 +19,14 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as Random from "effect/Random";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
@@ -56,6 +58,7 @@ import {
   makeProviderFailure,
 } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
+import { classifyFailureStopReason, isQuotaErrorText } from "./RunStopReason.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import { makeThreadSessionPreparation } from "./ThreadSessionTransitions.ts";
 import {
@@ -465,9 +468,22 @@ export const layer: Layer.Layer<
             updatedAt: now,
             ...input.item,
           };
+          const stopReason =
+            status === "failed" && input.item.type === "error"
+              ? classifyFailureStopReason(input.item.failure)
+              : undefined;
           const eventPayloads = [
             { type: "turn-item.updated", payload: item },
-            { type: "run.updated", payload: { ...run, status, ...started, completedAt: now } },
+            {
+              type: "run.updated",
+              payload: {
+                ...run,
+                status,
+                ...started,
+                ...(stopReason === undefined ? {} : { stopReason }),
+                completedAt: now,
+              },
+            },
             {
               type: "run-attempt.updated",
               payload: { ...attempt, status, ...started, completedAt: now },
@@ -515,6 +531,14 @@ export const layer: Layer.Layer<
           readonly message?: string;
         }) {
           const nestedCause = "cause" in failed.error ? failed.error.cause : undefined;
+          const failureMessage =
+            failed.message ??
+            knownProviderFailureMessage(failed.error) ??
+            (nestedCause instanceof Error
+              ? nestedCause.message
+              : typeof nestedCause === "string"
+                ? nestedCause
+                : failed.error.message);
           yield* settleRunBeforeStart({
             signal: failed.signal,
             status: "failed",
@@ -526,15 +550,8 @@ export const layer: Layer.Layer<
               title: failed.title,
               failure: makeProviderFailure({
                 cause: failed.error,
-                message:
-                  failed.message ??
-                  knownProviderFailureMessage(failed.error) ??
-                  (nestedCause instanceof Error
-                    ? nestedCause.message
-                    : typeof nestedCause === "string"
-                      ? nestedCause
-                      : failed.error.message),
-                class: "provider_error",
+                message: failureMessage,
+                class: isQuotaErrorText(failureMessage) ? "usage_limit" : "provider_error",
               }),
             },
           });
@@ -765,7 +782,7 @@ export const layer: Layer.Layer<
         if (!repaired.committed) return;
       }
       yield* prepareThreadSession({ projection, providerThread });
-      const sessionResult = yield* Effect.result(
+      const openProviderSession = () =>
         providerSessions.open({
           threadId: projection.thread.id,
           providerSessionId,
@@ -783,21 +800,45 @@ export const layer: Layer.Layer<
                 initialProviderItemIdentityVersion:
                   providerThread.nativeMetadata.itemIdentityVersion,
               }),
-        }),
-      );
+        });
+      let sessionResult = yield* Effect.result(openProviderSession());
       if (sessionResult._tag === "Failure") {
         const failure = sessionResult.failure;
         const requiresSignIn =
           "cause" in failure &&
           isProviderAdapterOpenSessionError(failure.cause) &&
           failure.cause.requiresSignIn === true;
-        if (input.willRetry === true && !requiresSignIn) return yield* failure;
-        yield* settleStartFailure({
-          signal: "provider-session-open-failure",
-          title: "Provider session failed to open",
-          error: sessionResult.failure,
-        });
-        return;
+        const failureText =
+          knownProviderFailureMessage(failure) ??
+          ("cause" in failure && failure.cause instanceof Error
+            ? failure.cause.message
+            : failure.message);
+        const quotaExhausted = isQuotaErrorText(failureText);
+        if (input.willRetry === true && !requiresSignIn && !quotaExhausted) return yield* failure;
+        if (!requiresSignIn && !quotaExhausted) {
+          const jitterMs =
+            process.env.VITEST !== undefined ? 0 : yield* Random.nextIntBetween(0, 500);
+          const retryDelayMs = process.env.VITEST !== undefined ? 0 : 2_000 + jitterMs;
+          yield* Effect.logWarning("provider-turn-start.session-open.retrying", {
+            threadId: projection.thread.id,
+            runId: run.id,
+            providerSessionId,
+            retryDelayMs,
+          });
+          if (retryDelayMs > 0) {
+            yield* Effect.sleep(Duration.millis(retryDelayMs));
+          }
+          if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+          sessionResult = yield* Effect.result(openProviderSession());
+        }
+        if (sessionResult._tag === "Failure") {
+          yield* settleStartFailure({
+            signal: "provider-session-open-failure",
+            title: "Provider session failed to open",
+            error: sessionResult.failure,
+          });
+          return;
+        }
       }
       const session = sessionResult.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;

@@ -52,6 +52,7 @@ import {
   makeProviderFailureTurnItem,
 } from "@t3tools/provider-core/server/failure";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
+import { classifyFailureStopReason, classifyInterruptStopReason } from "./RunStopReason.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 export interface ProviderEventRoutingState {
@@ -708,9 +709,18 @@ export const layer: Layer.Layer<
         // Omit delegatedCompletion; the startup snapshot must not overwrite newer acknowledgements, successors, or Stop barriers.
         const { delegatedCompletion: _delegatedCompletion, ...runWithoutDelegatedCompletion } =
           input.run;
+        const stopReason =
+          input.terminal.status === "interrupted"
+            ? classifyInterruptStopReason(reason, "provider_interrupt")
+            : input.terminal.status === "cancelled"
+              ? classifyInterruptStopReason(reason, "user_cancel")
+              : input.terminal.status === "failed"
+                ? classifyFailureStopReason(input.terminal.failure)
+                : undefined;
         const finalizedRun: OrchestrationV2Run = {
           ...runWithoutDelegatedCompletion,
           status: persistedStatus,
+          ...(stopReason === undefined ? {} : { stopReason }),
           completedAt: input.terminal.status === "completed" ? null : completedAt,
         };
         const finalizedRootNode: OrchestrationV2ExecutionNode = {

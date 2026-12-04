@@ -315,6 +315,7 @@ export const make = Effect.gen(function* () {
             ...run,
             status: "cancelled",
             cancellationReason: "server_restart",
+            stopReason: "server_restart",
             queuePosition: null,
             completedAt: now,
           },

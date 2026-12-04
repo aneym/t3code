@@ -26,11 +26,13 @@ import {
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -756,8 +758,36 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     runId: RunId | null,
   ) {
+    const runWithTransientRetry = Effect.gen(function* () {
+      const firstAttempt = yield* Effect.exit(prepareInBackground(input, threadId, runId));
+      if (Exit.isSuccess(firstAttempt)) return firstAttempt.value;
+      if (Cause.hasInterruptsOnly(firstAttempt.cause)) {
+        return yield* Effect.failCause(firstAttempt.cause);
+      }
+      const squashed = Cause.squash(firstAttempt.cause);
+      const failureMessage = squashed instanceof Error ? squashed.message : String(squashed);
+      if (/project not found|invalid|not a git repository/i.test(failureMessage)) {
+        return yield* Effect.failCause(firstAttempt.cause);
+      }
+      const jitterMs = process.env.VITEST !== undefined ? 0 : yield* Random.nextIntBetween(0, 500);
+      const retryDelayMs = process.env.VITEST !== undefined ? 0 : 2_000 + jitterMs;
+      yield* Effect.logWarning("thread-launch.workspace-preparation.retrying", {
+        threadId,
+        runId,
+        retryDelayMs,
+        error: failureMessage,
+      });
+      if (retryDelayMs > 0) {
+        yield* Effect.sleep(Duration.millis(retryDelayMs));
+      }
+      if (runId !== null) {
+        const current = yield* threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] });
+        if (current.runs.find((run) => run.id === runId)?.status !== "preparing") return;
+      }
+      return yield* prepareInBackground(input, threadId, runId);
+    });
     const preparation = Effect.gen(function* () {
-      const prepare = prepareInBackground(input, threadId, runId);
+      const prepare = runWithTransientRetry;
       if (
         runId === null ||
         (input.workspaceStrategy.type !== "worktree" && input.reusedWorktree === undefined)

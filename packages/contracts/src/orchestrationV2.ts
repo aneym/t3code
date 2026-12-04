@@ -673,6 +673,22 @@ export const OrchestrationV2RunCancellationReason = Schema.Literals([
 ]);
 export type OrchestrationV2RunCancellationReason = typeof OrchestrationV2RunCancellationReason.Type;
 
+export const OrchestrationV2RunStopReason = Schema.Literals([
+  "server_restart",
+  "user_cancel",
+  "task_cancel",
+  "timeout",
+  "provider_error",
+  "quota_exceeded",
+  "provider_interrupt",
+  "steer_replace",
+  "thread_archived",
+  "thread_deleted",
+  "workspace_preparation_failed",
+  "unknown",
+]);
+export type OrchestrationV2RunStopReason = typeof OrchestrationV2RunStopReason.Type;
+
 export const OrchestrationV2Run = Schema.Struct({
   id: RunId,
   threadId: ThreadId,
@@ -685,6 +701,7 @@ export const OrchestrationV2Run = Schema.Struct({
   activeAttemptId: Schema.NullOr(RunAttemptId),
   status: OrchestrationV2RunStatus,
   cancellationReason: Schema.optional(OrchestrationV2RunCancellationReason),
+  stopReason: Schema.optional(OrchestrationV2RunStopReason),
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   ...QueueHoldState.fields,
   retainBlockedCompletionHolds: Schema.optional(Schema.Boolean),

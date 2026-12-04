@@ -1166,7 +1166,7 @@ it.effect.each(["fails", "is interrupted"] as const)(
     Effect.gen(function* () {
       const fetchEntered = yield* Deferred.make<void>();
       const allowFetch = yield* Deferred.make<void>();
-      let fetchFailures = 1;
+      let fetchFailures = 2;
       const harness = makeHarness({
         fetchWorktreeBaseCommit: () =>
           fetchFailures-- <= 0

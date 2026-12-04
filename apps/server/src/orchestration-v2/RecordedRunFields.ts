@@ -23,5 +23,10 @@ export function preserveRunRecordedFields(
     (next.status === "cancelled" || next.status === "interrupted")
       ? { cancellationReason: current.cancellationReason }
       : {}),
+    ...(next.stopReason === undefined &&
+    current.stopReason !== undefined &&
+    (next.status === "cancelled" || next.status === "interrupted" || next.status === "failed")
+      ? { stopReason: current.stopReason }
+      : {}),
   };
 }
