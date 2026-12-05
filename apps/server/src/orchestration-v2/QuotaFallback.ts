@@ -27,6 +27,8 @@ const CODEX_MAX_FIVE_HOUR_USED_PCT = 85;
 const CODEX_MAX_FAIL_RATE_24H = 0.05;
 
 const VISUAL_TASK_CLASSES = new Set([
+  "visual_docs_ui",
+  "visual-docs-ui",
   "visual",
   "visual_ui",
   "visual-ui",

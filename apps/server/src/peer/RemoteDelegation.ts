@@ -28,6 +28,7 @@ import type * as Tool from "effect/ai/Tool";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
+  assertVisualTaskTargetAllowed,
   resolveDelegatedTaskClass,
   resolveInteractionMode,
   resolveRuntimeMode,
@@ -231,6 +232,15 @@ const make = Effect.gen(function* () {
         (instanceId === inherited.instanceId && model === inherited.model
           ? inherited.options
           : undefined);
+      const taskClass = resolveDelegatedTaskClass(input, {
+        model,
+        ...(options === undefined ? {} : { options }),
+      });
+      yield* assertVisualTaskTargetAllowed(taskClass, {
+        driver: target.driverKind,
+        providerInstanceId: instanceId,
+        model,
+      });
       // Modes asked for are checked against this thread. Omitted ones are left
       // to the other side, which inherits this thread's modes capped by the
       // link's access, so a narrower link still takes the task.
@@ -287,7 +297,6 @@ const make = Effect.gen(function* () {
         ...(launched.runId === null ? {} : { runId: launched.runId }),
         ...(worktreeBase === undefined ? {} : { worktreeBase }),
       };
-      const taskClass = resolveDelegatedTaskClass(input);
       const recorded = yield* threads
         .dispatch({
           type: "delegated_task.remote.request",
@@ -298,7 +307,7 @@ const make = Effect.gen(function* () {
           task,
           ...(input.title === undefined ? {} : { title: input.title }),
           ...(input.role === undefined ? {} : { role: input.role }),
-          ...(taskClass === undefined ? {} : { taskClass }),
+          taskClass,
           // The driver runs there; this side only labels the task with it.
           driver: ProviderDriverKind.make("remote"),
           modelSelection: launched.modelSelection,

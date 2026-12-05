@@ -408,39 +408,41 @@ describe("QuotaFallback", () => {
   });
 
   it("keeps visual taskClass fallback strictly within Claude", () => {
-    const resolved = resolveQuotaFallbackModelSelection(
-      baseSettings,
-      projectId,
-      {
+    for (const taskClass of ["visual_docs_ui", "visual_ui"]) {
+      const resolved = resolveQuotaFallbackModelSelection(
+        baseSettings,
+        projectId,
+        {
+          instanceId: claudeInstanceId,
+          model: "claude-fable-5-2",
+          options: [
+            { id: "effort", value: "high" },
+            { id: "fastMode", value: false },
+          ],
+        },
+        {
+          taskClass,
+          poolHealth: {
+            claude: { usableSeats: 2 },
+            gemini: { usableNow: true },
+            codex: {
+              usableSeats: 4,
+              usableSeatsUnderFiveHourCap: 4,
+              fiveHourUsedPct: 10,
+              failRate24h: 0,
+            },
+          },
+        },
+      );
+      assert.deepEqual(resolved, {
         instanceId: claudeInstanceId,
-        model: "claude-fable-5-2",
+        model: "claude-opus-5-5",
         options: [
           { id: "effort", value: "high" },
           { id: "fastMode", value: false },
         ],
-      },
-      {
-        taskClass: "visual_ui",
-        poolHealth: {
-          claude: { usableSeats: 2 },
-          gemini: { usableNow: true },
-          codex: {
-            usableSeats: 4,
-            usableSeatsUnderFiveHourCap: 4,
-            fiveHourUsedPct: 10,
-            failRate24h: 0,
-          },
-        },
-      },
-    );
-    assert.deepEqual(resolved, {
-      instanceId: claudeInstanceId,
-      model: "claude-opus-5-5",
-      options: [
-        { id: "effort", value: "high" },
-        { id: "fastMode", value: false },
-      ],
-    });
+      });
+    }
   });
 
   it.effect("loads model-fallback-chain.json and Agent LB pool health exports cleanly", () =>

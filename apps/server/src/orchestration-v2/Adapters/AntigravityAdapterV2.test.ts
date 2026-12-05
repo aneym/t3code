@@ -1220,6 +1220,26 @@ describe("AntigravityAdapterV2 subagent reads", () => {
       "x-agent-lb-seat: seat-1\nx-agent-lb-thread: thread:delegated-task:abc\nx-agent-lb-intent: visual_ui",
     );
     assert.equal(
+      env.AGY_LLM_GATEWAY_HEADERS,
+      "x-agent-lb-thread: thread:delegated-task:abc\nx-agent-lb-intent: visual_ui",
+    );
+    const jsonAgyEnv = withT3ThreadEnvironment(
+      {
+        AGY_LLM_GATEWAY_HEADERS: JSON.stringify({
+          "x-agent-lb-seat": "neon-1",
+          "X-Agent-Lb-Intent": "stale",
+        }),
+      },
+      "thread:delegated-task:abc",
+      "env:ax102",
+      { taskClass: "daily_coord_exec" },
+    );
+    assert.deepEqual(JSON.parse(jsonAgyEnv.AGY_LLM_GATEWAY_HEADERS ?? "{}"), {
+      "x-agent-lb-seat": "neon-1",
+      "x-agent-lb-thread": "thread:delegated-task:abc",
+      "x-agent-lb-intent": "daily_coord_exec",
+    });
+    assert.equal(
       mergeCustomHeaders("x-existing: 1", { "x-agent-lb-intent": "bad value\nwith space" }),
       "x-existing: 1",
     );
@@ -1286,6 +1306,10 @@ describe("AntigravityAdapterV2 subagent reads", () => {
         assert.equal(
           capturedEnvironment?.ANTHROPIC_CUSTOM_HEADERS,
           "x-agent-lb-seat: neon-1\nx-agent-lb-thread: thread:antigravity-env-check\nx-agent-lb-intent: research",
+        );
+        assert.equal(
+          capturedEnvironment?.AGY_LLM_GATEWAY_HEADERS,
+          "x-agent-lb-thread: thread:antigravity-env-check\nx-agent-lb-intent: research",
         );
       }).pipe(Effect.provide(layerSession), Effect.scoped),
   );

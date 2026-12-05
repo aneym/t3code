@@ -5338,6 +5338,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const continuedTaskId = projection.runs.find(
       (run) => run.id === command.restartContinuationOfRunId,
     )?.delegatedTaskId;
+    const inheritedRole =
+      command.role ?? projection.runs.findLast((run) => run.role !== undefined)?.role;
+    const inheritedTaskClass =
+      command.taskClass ??
+      projection.runs.findLast((run) => run.taskClass !== undefined)?.taskClass;
 
     if (projection.thread.settledOverride !== null) {
       const now = yield* DateTime.now;
@@ -5879,8 +5884,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
-        ...(command.role === undefined ? {} : { role: command.role }),
-        ...(command.taskClass === undefined ? {} : { taskClass: command.taskClass }),
+        ...(inheritedRole === undefined ? {} : { role: inheritedRole }),
+        ...(inheritedTaskClass === undefined ? {} : { taskClass: inheritedTaskClass }),
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -6234,8 +6239,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
           : {}),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
-        ...(command.role === undefined ? {} : { role: command.role }),
-        ...(command.taskClass === undefined ? {} : { taskClass: command.taskClass }),
+        ...(inheritedRole === undefined ? {} : { role: inheritedRole }),
+        ...(inheritedTaskClass === undefined ? {} : { taskClass: inheritedTaskClass }),
         ...wakeWorkStartedAt(projection.runs, command),
       };
       const attempt: OrchestrationV2RunAttempt = {
@@ -6928,6 +6933,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {}
         : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
+      ...(inheritedRole === undefined ? {} : { role: inheritedRole }),
+      ...(inheritedTaskClass === undefined ? {} : { taskClass: inheritedTaskClass }),
       ...wakeWorkStartedAt(projection.runs, command),
     };
     const attempt: OrchestrationV2RunAttempt = {

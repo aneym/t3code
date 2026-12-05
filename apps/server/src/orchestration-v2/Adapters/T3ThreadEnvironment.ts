@@ -41,6 +41,43 @@ export function mergeCustomHeaders(
   return lines.length > 0 ? lines.join("\n") : undefined;
 }
 
+function mergeAgyGatewayHeaders(
+  existing: string | undefined,
+  updates: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const normalizedUpdates = new Map<string, readonly [string, string]>();
+  for (const [rawKey, rawValue] of Object.entries(updates)) {
+    const key = rawKey.trim();
+    const value = normalizeHeaderValue(rawValue);
+    if (key.length === 0 || value === undefined) continue;
+    normalizedUpdates.set(key.toLowerCase(), [key, value]);
+  }
+  if (normalizedUpdates.size === 0) return existing;
+
+  const trimmedExisting = existing?.trim();
+  if (trimmedExisting !== undefined && trimmedExisting.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmedExisting);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const merged: Record<string, string> = {};
+        for (const [rawKey, rawValue] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof rawValue !== "string") continue;
+          const key = rawKey.trim();
+          if (key.length === 0 || normalizedUpdates.has(key.toLowerCase())) continue;
+          merged[key] = rawValue;
+        }
+        for (const [, [key, value]] of normalizedUpdates) {
+          merged[key] = value;
+        }
+        return JSON.stringify(merged);
+      }
+    } catch {
+      // Fall through to header-line merging when existing is not valid JSON.
+    }
+  }
+  return mergeCustomHeaders(existing, updates);
+}
+
 export function withT3ThreadEnvironment(
   environment: NodeJS.ProcessEnv,
   threadId: string,
@@ -69,12 +106,20 @@ export function withT3ThreadEnvironment(
     next.AGENT_LB_INTENT = normalizedTaskClass;
   }
 
-  const mergedHeaders = mergeCustomHeaders(environment.ANTHROPIC_CUSTOM_HEADERS, {
+  const headerUpdates = {
     ...(hasThreadId ? { "x-agent-lb-thread": normalizedThreadId } : {}),
     ...(hasTaskClass ? { "x-agent-lb-intent": normalizedTaskClass } : {}),
-  });
+  };
+  const mergedHeaders = mergeCustomHeaders(environment.ANTHROPIC_CUSTOM_HEADERS, headerUpdates);
   if (mergedHeaders !== undefined) {
     next.ANTHROPIC_CUSTOM_HEADERS = mergedHeaders;
+  }
+  const mergedAgyHeaders = mergeAgyGatewayHeaders(
+    environment.AGY_LLM_GATEWAY_HEADERS,
+    headerUpdates,
+  );
+  if (mergedAgyHeaders !== undefined) {
+    next.AGY_LLM_GATEWAY_HEADERS = mergedAgyHeaders;
   }
   return next;
 }

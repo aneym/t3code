@@ -54,6 +54,7 @@ import {
   type OrchestratorMcpThreadTimelineItem,
   type OrchestratorMcpThreadWaitInput,
   type OrchestratorMcpThreadWaitResult,
+  type ProviderDriverKind,
   type ProviderInteractionMode,
   type ProviderOptionDescriptor,
   ProviderRequestKind,
@@ -115,6 +116,7 @@ import {
 } from "./McpInvocationContext.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import {
+  assertVisualTaskTargetAllowed,
   interactionModeRank,
   resolveDelegatedTaskClass,
   resolveInteractionMode,
@@ -150,6 +152,7 @@ const DEFAULT_THREAD_RUN_LIMIT = 10;
 const DEFAULT_THREAD_ITEM_MAX_CHARS = 20_000;
 
 interface ResolvedTarget {
+  readonly driver: ProviderDriverKind;
   readonly modelSelection: ModelSelection;
   readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
 }
@@ -1369,6 +1372,7 @@ const make = Effect.gen(function* () {
       }
     }
     return {
+      driver: provider.driver,
       modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
       supportedRuntimeModes: provider.supportedRuntimeModes,
     };
@@ -2298,6 +2302,14 @@ const make = Effect.gen(function* () {
         providers,
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
       });
+      const resolvedTaskClass = resolveDelegatedTaskClass(input, target.modelSelection);
+      if (!isRetryOfAcceptedDelegation) {
+        yield* assertVisualTaskTargetAllowed(resolvedTaskClass, {
+          driver: target.driver,
+          providerInstanceId: target.modelSelection.instanceId,
+          model: target.modelSelection.model,
+        });
+      }
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
@@ -2340,7 +2352,6 @@ const make = Effect.gen(function* () {
       // ThreadManagementService.dispatch is the chokepoint for this command
       // type's own enablement check, using the same command id and its
       // receipt-replay exemption, so no separate assert runs here.
-      const resolvedTaskClass = resolveDelegatedTaskClass(input);
       const result = yield* threadManagement
         .dispatch({
           type: "delegated_task.request",
@@ -2353,7 +2364,7 @@ const make = Effect.gen(function* () {
           task: taskPrompt(input),
           ...(input.title === undefined ? {} : { title: input.title }),
           ...(input.role === undefined ? {} : { role: input.role }),
-          ...(resolvedTaskClass === undefined ? {} : { taskClass: resolvedTaskClass }),
+          taskClass: resolvedTaskClass,
           modelSelection: target.modelSelection,
           runtimeMode,
           interactionMode,
