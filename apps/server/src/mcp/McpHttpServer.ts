@@ -1026,7 +1026,7 @@ const imageToolRegistration = <Tools extends Record<string, Tool.Any>, A, E, R, 
     Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)),
   );
 
-export const layerHtmlToolkit = Layer.mergeAll(
+const layerHtmlToolkit = Layer.mergeAll(
   toolkitRegistration(HtmlRenderToolkit, HtmlHandlers.layerRender),
   imageToolRegistration(registerHtmlPreview(), HtmlHandlers.layerPreview),
 ).pipe(Layer.provide(HtmlRender.layer));
@@ -1072,10 +1072,7 @@ const layerEnvironmentToolkit = toolkitRegistration(
 
 export const layerProjectRegistration = toolkitRegistration(ProjectToolkit, ProjectHandlers.layer);
 
-export const layerAttachmentToolkit = toolkitRegistration(
-  AttachmentToolkit,
-  AttachmentHandlers.layer,
-);
+const layerAttachmentToolkit = toolkitRegistration(AttachmentToolkit, AttachmentHandlers.layer);
 
 export const layerPullRequestsToolkit = toolkitRegistration(
   PullRequestsToolkit,

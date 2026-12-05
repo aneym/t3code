@@ -212,7 +212,7 @@ export function deriveThreadFromProviderThread(input: {
   );
 }
 
-export function deriveProviderThread(input: {
+function deriveProviderThread(input: {
   readonly driver: ProviderDriverKind;
   readonly providerInstanceId?: ProviderInstanceId;
   readonly nativeThreadId: string;
