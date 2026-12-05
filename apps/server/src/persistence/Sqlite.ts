@@ -10,6 +10,10 @@ import { initializeV2Database } from "./initializeV2Database.ts";
 import * as ServerConfig from "../config.ts";
 
 const WAL_SIZE_LIMIT_BYTES = 32 * 1024 * 1024;
+// SQLite's default 2 MB page cache makes every cold lookup a read() syscall on a multi-GB
+// database. Map the first 2 GB and cache 256 MB on the writer and 64 MB on each reader.
+const MMAP_PRAGMA = "PRAGMA mmap_size = 2147483648;";
+const READER_PRAGMAS = `PRAGMA cache_size = -65536; ${MMAP_PRAGMA} PRAGMA temp_store = MEMORY;`;
 
 const layerSetup = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -29,6 +33,8 @@ const layerSetup = Layer.effectDiscard(
     // Keep statement journals and sort spills off the main thread's disk path.
     // Large statements and open savepoints can increase peak memory use.
     yield* sql`PRAGMA temp_store = MEMORY;`;
+    yield* sql`PRAGMA cache_size = -262144;`;
+    yield* sql.unsafe(MMAP_PRAGMA);
     // PASSIVE checkpoints retain peak WAL size until the last connection closes.
     yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
     yield* runMigrations();
@@ -52,6 +58,7 @@ export const layerFromPath = Effect.fn("makeSqlitePersistenceLive")(function* (d
     NodeSqliteClient.layer({
       filename: dbPath,
       readerWorker: true,
+      readerPragmas: READER_PRAGMAS,
       // Run checkpoint fsyncs off the event loop so slow disk flushes cannot stall clients.
       checkpointWorker: true,
       spanAttributes: {

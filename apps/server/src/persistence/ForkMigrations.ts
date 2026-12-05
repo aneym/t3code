@@ -7,6 +7,7 @@ import ProjectionProjectsPinOrder from "./ForkMigrations/003_ProjectionProjectsP
 
 import ChildSettlementIndexes from "./ForkMigrations/004_ChildSettlementIndexes.ts";
 import RemoveUnusedEventCorrelationIndex from "./ForkMigrations/005_RemoveUnusedEventCorrelationIndex.ts";
+import OlderSettledThreadsIndex from "./ForkMigrations/006_OlderSettledThreadsIndex.ts";
 
 const run = Migrator.make({});
 const loader = Migrator.fromRecord({
@@ -15,6 +16,7 @@ const loader = Migrator.fromRecord({
   "3_ProjectionProjectsPinOrder": ProjectionProjectsPinOrder,
   "4_ChildSettlementIndexes": ChildSettlementIndexes,
   "5_RemoveUnusedEventCorrelationIndex": RemoveUnusedEventCorrelationIndex,
+  "6_OlderSettledThreadsIndex": OlderSettledThreadsIndex,
 });
 
 export const runForkMigrations = Effect.fn("runForkMigrations")(function* () {

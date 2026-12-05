@@ -23,6 +23,7 @@ import * as Settings from "../serverSettings.ts";
 
 // Bound each reclaim pass to one minute of churn.
 const RECLAIM_PAGES_PER_PASS = 1024;
+const RECLAIM_BATCH_PAGES = 256;
 const COMPACTION_INTERVAL = Duration.hours(6);
 
 export class DatabaseStorage extends Context.Service<
@@ -97,11 +98,11 @@ const make = Effect.gen(function* () {
 
   const reclaim = Effect.gen(function* () {
     if (!(yield* readLayout).incrementalVacuum) return;
-    // The driver steps once per statement; incremental_vacuum frees one page per step. Yield between pages.
-    for (let page = 0; page < RECLAIM_PAGES_PER_PASS; page++) {
-      const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-      if ((free[0]?.freelist_count ?? 0) === 0) break;
-      yield* sql`PRAGMA incremental_vacuum(1)`;
+    // One statement frees a batch and returns a row per freed page; a short batch emptied the
+    // freelist. Yield between batches.
+    for (let pages = 0; pages < RECLAIM_PAGES_PER_PASS; pages += RECLAIM_BATCH_PAGES) {
+      const freed = yield* sql.unsafe(`PRAGMA incremental_vacuum(${RECLAIM_BATCH_PAGES})`);
+      if (freed.length < RECLAIM_BATCH_PAGES) break;
       yield* Effect.yieldNow;
     }
   }).pipe(

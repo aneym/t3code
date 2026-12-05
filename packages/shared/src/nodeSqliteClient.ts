@@ -35,6 +35,8 @@ export interface SqliteClientConfig {
   readonly spanAttributes?: Record<string, unknown> | undefined;
   /** Ignored for in-memory databases, which cannot share a second connection. */
   readonly readerWorker?: boolean | undefined;
+  /** PRAGMA statements each reader worker runs when it opens; PRAGMAs are per connection. */
+  readonly readerPragmas?: string | undefined;
   /** Ignored for in-memory databases. */
   readonly checkpointWorker?: boolean | undefined;
 }
@@ -204,7 +206,7 @@ try {
     readOnly: true,
     allowExtension: workerData.allowExtension,
   });
-  next.exec("PRAGMA busy_timeout = 5000;");
+  next.exec("PRAGMA busy_timeout = 5000;" + workerData.pragmas);
   // Without WAL a reader's shared lock blocks the writer's commits, so refuse.
   const mode = String(next.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase();
   if (mode !== "wal") throw new Error("database uses journal_mode " + mode + ", not wal");
@@ -317,6 +319,7 @@ const makeReader = Effect.fnUntraced(function* (
         filename: options.filename,
         allowExtension: false,
         prepareCacheSize: 200,
+        pragmas: options.readerPragmas ?? "",
       },
     });
     let announce: (startup: ReaderStartup) => void = () => {};
@@ -955,7 +958,11 @@ const make = Effect.fn("makeWithDatabase")(function* (
       if (cached !== undefined) {
         return cached;
       }
-      const value = statement.columns().length > 0;
+      // incremental_vacuum(N) has no columns and frees one page per step: run() stops after
+      // one page, all() drains all N and returns one row per freed page.
+      const value =
+        statement.columns().length > 0 ||
+        /^\s*PRAGMA\s+incremental_vacuum\b/i.test(statement.sourceSQL);
       statementReaderCache.set(statement, value);
       return value;
     };
