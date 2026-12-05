@@ -121,7 +121,6 @@
   "src/orchestration-v2/boundedSnapshotTransport.test.ts": 2.2,
   "src/orchestration-v2/legacy/LegacyV1Cutover.integration.test.ts": 1.4,
   "src/orchestration-v2/legacy/LegacyV1ThreadImporter.test.ts": 0.5,
-  "src/orchestration-v2/runtimeLayer.test.ts": 2.8,
   "src/orchestration-v2/testkit/AcpRegistryReplayFixtures.integration.test.ts": 4.8,
   "src/orchestration-v2/testkit/ClaudeReplayFixtures.integration.test.ts": 13.7,
   "src/orchestration-v2/testkit/CodexReplayFixtures.integration.test.ts": 6.4,
