@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 import type * as Tool from "effect/ai/Tool";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { WORKTREE_BROKEN_REPORT } from "../mcp/delegatedTaskModes.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { WorktreeToolkit } from "../mcp/toolkits/worktree/tools.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -85,10 +86,14 @@ const make = Effect.gen(function* () {
           message: 'Isolation "worktree" needs this thread\'s checkout to have a commit.',
         });
       }
+      const baseMessage = params.message ?? "";
+      const reportLine = baseMessage.includes(WORKTREE_BROKEN_REPORT)
+        ? ""
+        : `\n\n${WORKTREE_BROKEN_REPORT}`;
       const launchFrom = (baseRef: string, startFromOrigin: boolean) =>
         forwarding.call(scope, ProjectToolkit.tools.t3_thread_launch, environmentId, {
           ...params,
-          message: `${params.message ?? ""}${COMMIT_ONLY}`,
+          message: `${baseMessage}${reportLine}${COMMIT_ONLY}`,
           workspaceStrategy: { type: "worktree", baseRef, startFromOrigin },
         });
       const { commit, fetchable } = base;

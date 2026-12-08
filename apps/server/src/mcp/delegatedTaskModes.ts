@@ -342,9 +342,14 @@ export function assertVisualTaskTargetAllowed(
   );
 }
 
+export const WORKTREE_BROKEN_REPORT =
+  'If the task or this environment is broken, report it via `issue_report` (or `rails issue_report -` with `{"what_happened":"..."}` on stdin if no `issue_report` tool is loaded); never include a secret value.';
+
 /** The task as its child receives it, with the role the caller asked for. */
 export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
-  return input.role === undefined || input.role === "general"
-    ? input.task
-    : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
+  const body =
+    input.role === undefined || input.role === "general"
+      ? input.task
+      : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
+  return input.isolation === "worktree" ? `${body}\n\n${WORKTREE_BROKEN_REPORT}` : body;
 }
