@@ -198,9 +198,11 @@ import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
+  ProviderUsageLimitError,
   makeProviderFailure,
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
+import { isQuotaErrorText } from "../RunStopReason.ts";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -633,6 +635,44 @@ function queryRunnerError(cause: unknown, method: string): ClaudeAgentSdkQueryRu
   return isClaudeAgentSdkQueryRunnerError(cause)
     ? cause
     : new ClaudeAgentSdkQueryRunnerError({ cause, method });
+}
+
+const CLAUDE_LIMITS_RESET_AT_PATTERN = /Limits reset at (\d{4}-\d{2}-\d{2}T[^\s·,;]+)/i;
+
+export function claudeTurnStartUsageLimitError(
+  cause: unknown,
+): ProviderUsageLimitError | undefined {
+  if (!isClaudeAgentSdkQueryRunnerError(cause)) return undefined;
+  const seen = new Set<unknown>();
+  let current: unknown = cause.cause;
+  for (let depth = 0; depth < 8 && current != null && !seen.has(current); depth++) {
+    seen.add(current);
+    const text =
+      typeof current === "string"
+        ? current
+        : current instanceof Error
+          ? current.message
+          : typeof current === "object" &&
+              typeof (current as { readonly message?: unknown }).message === "string"
+            ? (current as { readonly message: string }).message
+            : undefined;
+    if (text !== undefined && isQuotaErrorText(text)) {
+      const resetMatch = CLAUDE_LIMITS_RESET_AT_PATTERN.exec(text)?.[1];
+      const resetAt =
+        resetMatch !== undefined && Number.isFinite(Date.parse(resetMatch))
+          ? DateTime.formatIso(DateTime.makeUnsafe(resetMatch))
+          : undefined;
+      return new ProviderUsageLimitError({
+        detail: "Claude API rate limit reached. Try again later.",
+        code: "api_error_429",
+        ...(resetAt === undefined ? {} : { resetAt }),
+        cause,
+      });
+    }
+    if (typeof current !== "object") break;
+    current = (current as { readonly cause?: unknown }).cause;
+  }
+  return undefined;
 }
 
 function closeClaudeQuery(queryRuntime: ClaudeQuery) {
@@ -10881,7 +10921,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     threadId: turnInput.threadId,
                     providerThreadId: turnInput.providerThread.id,
                     runId: turnInput.runId,
-                    cause,
+                    cause: claudeTurnStartUsageLimitError(cause) ?? cause,
                   }),
               ),
             ),
@@ -11314,7 +11354,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       driver: CLAUDE_PROVIDER,
                       providerSessionId: input.providerSessionId,
                       providerThreadId: threadInput.providerThread.id,
-                      cause,
+                      cause: claudeTurnStartUsageLimitError(cause) ?? cause,
                     }),
                 ),
               ),
@@ -11683,7 +11723,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               new ProviderAdapter.ProviderAdapterOpenSessionError({
                 driver: CLAUDE_PROVIDER,
                 providerSessionId: input.providerSessionId,
-                cause,
+                cause: claudeTurnStartUsageLimitError(cause) ?? cause,
               }),
           ),
         ),

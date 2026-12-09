@@ -12,6 +12,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   RunId,
   type ServerSettings,
   ThreadId,
@@ -29,7 +30,7 @@ import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
@@ -47,6 +48,11 @@ import {
   QUOTA_FALLBACK_MESSAGE_PREFIX,
   resolveQuotaFallbackModelSelection,
 } from "./QuotaFallback.ts";
+import {
+  ClaudeAgentSdkQueryRunnerError,
+  claudeTurnStartUsageLimitError,
+} from "./Adapters/ClaudeAdapterV2.ts";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { preserveRunRecordedFields } from "./RecordedRunFields.ts";
 import {
   classifyFailureStopReason,
@@ -101,6 +107,27 @@ describe("RunStopReason", () => {
       classifyFailureStopReason({ class: "usage_limit", code: null, message: "Quota exhausted" }),
       "quota_exceeded",
     );
+    const setModel429 = new ClaudeAgentSdkQueryRunnerError({
+      method: "setModel",
+      cause: new Error(
+        "API error: 429 10 Anthropic accounts exist, but none are selectable for claude-fable-5-2/anthropic_top; Limits reset at 2026-12-09T12:00:28+00:00 · model not changed",
+      ),
+    });
+    const turnStartError = new ProviderAdapter.ProviderAdapterTurnStartError({
+      driver: ProviderDriverKind.make("claudeAgent"),
+      threadId: ThreadId.make("thread:set-model-429"),
+      providerThreadId: ProviderThreadId.make("provider-thread:set-model-429"),
+      runId: RunId.make("run:set-model-429"),
+      cause: claudeTurnStartUsageLimitError(setModel429) ?? setModel429,
+    });
+    const turnStartFailure = makeProviderFailure({
+      cause: turnStartError,
+      class: "provider_error",
+    });
+    assert.equal(turnStartFailure.class, "usage_limit");
+    assert.equal(turnStartFailure.code, "api_error_429");
+    assert.equal(turnStartFailure.resetAt, "2026-12-09T12:00:28.000Z");
+    assert.equal(classifyFailureStopReason(turnStartFailure), "quota_exceeded");
     assert.equal(
       classifyFailureStopReason({
         class: "provider_error",

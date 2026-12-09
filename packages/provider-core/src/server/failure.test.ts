@@ -17,6 +17,7 @@ import {
   MAX_PROVIDER_FAILURE_MESSAGE_LENGTH,
   ContextHandoffBudgetError,
   ContextHandoffBackgroundWorkError,
+  ProviderUsageLimitError,
 } from "./failure.ts";
 import * as IdAllocator from "./IdAllocator.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -94,6 +95,33 @@ it("preserves actionable handoff errors wrapped by turn startup", () => {
     });
     assert.equal(makeProviderFailure({ cause: Cause.fail(cause) }).message, error.message);
   }
+});
+
+it("classifies ProviderUsageLimitError wrapped by turn startup as usage_limit without leaking raw cause", () => {
+  const usageError = new ProviderUsageLimitError({
+    detail: "Claude API rate limit reached. Try again later.",
+    code: "api_error_429",
+    resetAt: "2026-12-09T12:00:28+00:00",
+    cause: new Error("Bearer secret-token should never leak"),
+  });
+  const cause = new ProviderAdapter.ProviderAdapterTurnStartError({
+    driver: ProviderDriverKind.make("claudeAgent"),
+    threadId: ThreadId.make("thread:quota-turn-start"),
+    providerThreadId: ProviderThreadId.make("provider-thread:quota-turn-start"),
+    runId: RunId.make("run:quota-turn-start"),
+    cause: usageError,
+  });
+  const failure = makeProviderFailure({
+    cause: Cause.fail(cause),
+    class: "provider_error",
+  });
+  assert.deepEqual(failure, {
+    class: "usage_limit",
+    message: "Claude API rate limit reached. Try again later.",
+    code: "api_error_429",
+    retryable: true,
+    resetAt: "2026-12-09T12:00:28.000Z",
+  });
 });
 
 it("keeps unrecognized reasons and provider text out of category messages", () => {
