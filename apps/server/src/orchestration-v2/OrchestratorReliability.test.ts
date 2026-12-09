@@ -445,6 +445,302 @@ describe("QuotaFallback", () => {
     }
   });
 
+  it("falls back claude-fable-5-2 to claude-opus-5-5 at the same effort for any taskClass and never falls back to Neon or Sol", () => {
+    const fallbackChain = {
+      chains: {
+        fable: [
+          {
+            modelSelection: {
+              instanceId: claudeInstanceId,
+              model: "claude-fable-5-2",
+              options: [
+                { id: "effort", value: "medium" },
+                { id: "fastMode", value: false },
+              ],
+            },
+          },
+          {
+            modelSelection: {
+              instanceId: claudeInstanceId,
+              model: "claude-opus-5-5",
+              options: [
+                { id: "effort", value: "high" },
+                { id: "fastMode", value: false },
+              ],
+            },
+          },
+        ],
+        opus: [
+          {
+            modelSelection: {
+              instanceId: claudeInstanceId,
+              model: "claude-opus-5-5",
+              options: [
+                { id: "effort", value: "high" },
+                { id: "fastMode", value: false },
+              ],
+            },
+          },
+          {
+            modelSelection: {
+              instanceId: claudeInstanceId,
+              model: "claude-fable-5-2",
+              options: [
+                { id: "effort", value: "medium" },
+                { id: "fastMode", value: false },
+              ],
+            },
+          },
+          {
+            modelSelection: {
+              instanceId: agyInstanceId,
+              model: "gemini-4-neon",
+              options: [{ id: "thought_level", value: "medium" }],
+            },
+          },
+        ],
+      },
+    };
+    const healthyNonFablePools = {
+      claude: { usableSeats: 7, fableUsableSeats: 0 },
+      gemini: { usableNow: true },
+      codex: {
+        usableSeats: 4,
+        usableSeatsUnderFiveHourCap: 4,
+        fiveHourUsedPct: 10,
+        failRate24h: 0,
+      },
+    };
+
+    for (const [taskClass, effort] of [
+      ["daily_coord_exec", "medium"],
+      ["review_eval_judge", "high"],
+      ["visual_docs_ui", "medium"],
+      ["visual_docs_ui", "low"],
+      [undefined, "medium"],
+    ] as const) {
+      const resolved = resolveQuotaFallbackModelSelection(
+        baseSettings,
+        projectId,
+        {
+          instanceId: claudeInstanceId,
+          model: "claude-fable-5-2",
+          options: [
+            { id: "effort", value: effort },
+            { id: "fastMode", value: false },
+          ],
+        },
+        {
+          isLaneThread: true,
+          ...(taskClass === undefined ? {} : { taskClass }),
+          fallbackChain,
+          poolHealth: healthyNonFablePools,
+        },
+      );
+      assert.deepEqual(resolved, {
+        instanceId: claudeInstanceId,
+        model: "claude-opus-5-5",
+        options: [
+          { id: "effort", value: effort },
+          { id: "fastMode", value: false },
+        ],
+      });
+    }
+
+    // Even when Claude pool is completely down or settings.fallbackModelSelection is Neon,
+    // claude-fable-5-2 must never fall back to Neon, Hydrogen, or Sol.
+    assert.isNull(
+      resolveQuotaFallbackModelSelection(
+        {
+          ...baseSettings,
+          fallbackModelSelection: {
+            instanceId: agyInstanceId,
+            model: "gemini-4-neon",
+            options: [{ id: "thought_level", value: "medium" }],
+          },
+        },
+        projectId,
+        {
+          instanceId: claudeInstanceId,
+          model: "claude-fable-5-2",
+          options: [
+            { id: "effort", value: "medium" },
+            { id: "fastMode", value: false },
+          ],
+        },
+        {
+          isLaneThread: true,
+          taskClass: "daily_coord_exec",
+          fallbackChain,
+          poolHealth: {
+            ...healthyNonFablePools,
+            claude: { usableSeats: 0, fableUsableSeats: 0 },
+          },
+        },
+      ),
+    );
+
+    // General non-Fable fallback behavior remains intact for non-visual Opus failures.
+    assert.deepEqual(
+      resolveQuotaFallbackModelSelection(
+        baseSettings,
+        projectId,
+        {
+          instanceId: claudeInstanceId,
+          model: "claude-opus-5-5",
+          options: [
+            { id: "effort", value: "high" },
+            { id: "fastMode", value: false },
+          ],
+        },
+        {
+          isLaneThread: true,
+          taskClass: "daily_coord_exec",
+          fallbackChain,
+          poolHealth: healthyNonFablePools,
+        },
+      ),
+      {
+        instanceId: agyInstanceId,
+        model: "gemini-4-neon",
+        options: [{ id: "thought_level", value: "medium" }],
+      },
+    );
+  });
+
+  it.effect(
+    "reads fable_weekly_headroom_pct from headroom.json so Neon skips exhausted Fable straight to Opus",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-quota-fable-headroom-" });
+        const stateDir = path.join(dir, "state");
+        const exportDir = path.join(dir, "exports");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.makeDirectory(exportDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(stateDir, "model-fallback-chain.json"),
+          JSON.stringify({
+            schema: "model-fallback-chain/1",
+            chains: {
+              neon: [
+                {
+                  providerInstanceId: agyInstanceId,
+                  model: "gemini-4-neon",
+                  options: [{ id: "thought_level", value: "medium" }],
+                },
+                {
+                  providerInstanceId: claudeInstanceId,
+                  model: "claude-fable-5-2",
+                  options: [
+                    { id: "effort", value: "medium" },
+                    { id: "fastMode", value: false },
+                  ],
+                },
+                {
+                  providerInstanceId: claudeInstanceId,
+                  model: "claude-opus-5-5",
+                  options: [
+                    { id: "effort", value: "high" },
+                    { id: "fastMode", value: false },
+                  ],
+                },
+              ],
+              fable: [
+                {
+                  providerInstanceId: claudeInstanceId,
+                  model: "claude-fable-5-2",
+                  options: [
+                    { id: "effort", value: "medium" },
+                    { id: "fastMode", value: false },
+                  ],
+                },
+                {
+                  providerInstanceId: claudeInstanceId,
+                  model: "claude-opus-5-5",
+                  options: [
+                    { id: "effort", value: "high" },
+                    { id: "fastMode", value: false },
+                  ],
+                },
+              ],
+            },
+          }),
+        );
+        yield* fs.writeFileString(
+          path.join(exportDir, "headroom.json"),
+          JSON.stringify({
+            pool_summary: { usable_now: ["seat-1", "seat-2"] },
+            accounts_now: [
+              {
+                account: "seat-1",
+                usable_now: true,
+                fable_weekly_used_pct: 100.0,
+                fable_weekly_headroom_pct: 0.0,
+                fable_resets: "2099-01-01T00:00:00Z",
+              },
+              {
+                account: "seat-2",
+                usable_now: true,
+                fable_weekly_used_pct: 100.0,
+                fable_weekly_headroom_pct: 0.0,
+                fable_resets: "2099-01-01T00:00:00Z",
+              },
+            ],
+          }),
+        );
+        yield* fs.writeFileString(
+          path.join(exportDir, "gemini.json"),
+          JSON.stringify({ plans: [{ usable_now: true }] }),
+        );
+        const loaded = yield* loadQuotaFallbackContext({ stateDir, agentLbExportDir: exportDir });
+        assert.equal(loaded.poolHealth.claude?.usableSeats, 2);
+        assert.equal(loaded.poolHealth.claude?.fableUsableSeats, 0);
+
+        assert.deepEqual(
+          resolveQuotaFallbackModelSelection(
+            baseSettings,
+            projectId,
+            { instanceId: agyInstanceId, model: "gemini-4-neon", options: [] },
+            { isLaneThread: true, taskClass: "daily_coord_exec", ...loaded },
+          ),
+          {
+            instanceId: claudeInstanceId,
+            model: "claude-opus-5-5",
+            options: [
+              { id: "effort", value: "high" },
+              { id: "fastMode", value: false },
+            ],
+          },
+        );
+
+        assert.deepEqual(
+          resolveQuotaFallbackModelSelection(
+            baseSettings,
+            projectId,
+            {
+              instanceId: claudeInstanceId,
+              model: "claude-fable-5-2",
+              options: [
+                { id: "effort", value: "medium" },
+                { id: "fastMode", value: false },
+              ],
+            },
+            { isLaneThread: true, taskClass: "daily_coord_exec", ...loaded },
+          ),
+          {
+            instanceId: claudeInstanceId,
+            model: "claude-opus-5-5",
+            options: [
+              { id: "effort", value: "medium" },
+              { id: "fastMode", value: false },
+            ],
+          },
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("loads model-fallback-chain.json and Agent LB pool health exports cleanly", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

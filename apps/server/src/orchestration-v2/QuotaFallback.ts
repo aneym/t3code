@@ -62,6 +62,7 @@ export interface CodexPoolHealth {
 
 export interface ClaudePoolHealth {
   readonly usableSeats: number;
+  readonly fableUsableSeats?: number;
 }
 
 export interface GeminiPoolHealth {
@@ -112,6 +113,17 @@ function isVisualTaskClass(taskClass: string | undefined): boolean {
   return VISUAL_TASK_CLASSES.has(taskClass.trim().toLowerCase());
 }
 
+function isFableModel(model: string): boolean {
+  return model.toLowerCase().includes("fable");
+}
+
+function sameProviderModel(left: ModelSelection, right: ModelSelection): boolean {
+  return (
+    left.instanceId === right.instanceId &&
+    left.model.trim().toLowerCase() === right.model.trim().toLowerCase()
+  );
+}
+
 function resolveDriver(
   settings: ServerSettings,
   instanceId: ProviderInstanceId,
@@ -123,6 +135,7 @@ function isCandidateHealthy(
   driver: ProviderDriverKind | undefined,
   poolHealth: QuotaFallbackPoolHealth | null | undefined,
   allowUnknownCodex: boolean,
+  candidateModel?: string,
 ): boolean {
   if (driver === "codex") {
     if (poolHealth?.codex !== undefined) {
@@ -132,7 +145,15 @@ function isCandidateHealthy(
   }
   if (driver === "claudeAgent") {
     if (poolHealth?.claude !== undefined) {
-      return poolHealth.claude.usableSeats > 0;
+      if (poolHealth.claude.usableSeats <= 0) return false;
+      if (
+        candidateModel !== undefined &&
+        isFableModel(candidateModel) &&
+        poolHealth.claude.fableUsableSeats !== undefined
+      ) {
+        return poolHealth.claude.fableUsableSeats > 0;
+      }
+      return true;
     }
     return true;
   }
@@ -145,12 +166,19 @@ function isCandidateHealthy(
   return true;
 }
 
-function isCandidateAllowedForTaskClass(
+function isCandidateAllowedForFallback(
   driver: ProviderDriverKind | undefined,
+  candidateModel: string,
+  failedSelection: ModelSelection,
   taskClass: string | undefined,
 ): boolean {
-  if (!isVisualTaskClass(taskClass)) return true;
-  return driver === "claudeAgent";
+  if (isFableModel(failedSelection.model)) {
+    return driver === CLAUDE_DRIVER && !isFableModel(candidateModel);
+  }
+  if (isVisualTaskClass(taskClass)) {
+    return driver === CLAUDE_DRIVER;
+  }
+  return true;
 }
 
 const decodeUnknownJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
@@ -320,18 +348,51 @@ function parseClaudePoolHealth(raw: unknown): ClaudePoolHealth | undefined {
   const root = asRecord(raw);
   if (root === null) return undefined;
   const summary = asRecord(root.pool_summary);
+  let usableSeats: number | undefined;
   if (summary !== null && Array.isArray(summary.usable_now)) {
-    return { usableSeats: summary.usable_now.length };
+    usableSeats = summary.usable_now.length;
   }
+  let fableUsableSeats: number | undefined;
   if (Array.isArray(root.accounts_now)) {
-    let usableSeats = 0;
+    let countedUsable = 0;
+    let countedFableUsable = 0;
+    let sawFableReading = false;
+    const nowMs = Date.now();
     for (const item of root.accounts_now) {
       const account = asRecord(item);
-      if (account?.usable_now === true) usableSeats += 1;
+      if (account?.usable_now !== true) continue;
+      countedUsable += 1;
+      const resetMs =
+        typeof account.fable_resets === "string" ? Date.parse(account.fable_resets) : Number.NaN;
+      if (Number.isFinite(resetMs) && resetMs <= nowMs) {
+        sawFableReading = true;
+        countedFableUsable += 1;
+        continue;
+      }
+      const fableHeadroom = finiteNumber(account.fable_weekly_headroom_pct);
+      const fableUsed = finiteNumber(account.fable_weekly_used_pct);
+      if (fableHeadroom !== null) {
+        sawFableReading = true;
+        if (fableHeadroom > 0) countedFableUsable += 1;
+      } else if (fableUsed !== null) {
+        sawFableReading = true;
+        if (fableUsed < 100) countedFableUsable += 1;
+      } else {
+        countedFableUsable += 1;
+      }
     }
-    return { usableSeats };
+    if (usableSeats === undefined) {
+      usableSeats = countedUsable;
+    }
+    if (sawFableReading) {
+      fableUsableSeats = countedFableUsable;
+    }
   }
-  return undefined;
+  if (usableSeats === undefined) return undefined;
+  return {
+    usableSeats,
+    ...(fableUsableSeats === undefined ? {} : { fableUsableSeats }),
+  };
 }
 
 function parseGeminiPoolHealth(raw: unknown): GeminiPoolHealth | undefined {
@@ -457,6 +518,26 @@ function isOptInOnlyFallbackModel(model: string): boolean {
   return model.toLowerCase().includes("hydrogen");
 }
 
+function applyFailedEffortToClaudeFallback(
+  candidate: ModelSelection,
+  failedSelection: ModelSelection,
+  isLaneThread: boolean,
+): ModelSelection {
+  const resolvedEffort = effortFromSelection(failedSelection, isLaneThread ? "medium" : "high");
+  const fastModeOption = candidate.options?.find((option) => option.id === "fastMode") ??
+    failedSelection.options?.find((option) => option.id === "fastMode") ?? {
+      id: "fastMode",
+      value: false,
+    };
+  const remainingOptions = (candidate.options ?? []).filter(
+    (option) => option.id !== "effort" && option.id !== "fastMode",
+  );
+  return {
+    ...candidate,
+    options: [{ id: "effort", value: resolvedEffort }, fastModeOption, ...remainingOptions],
+  };
+}
+
 export function resolveQuotaFallbackModelSelection(
   settings: ServerSettings,
   projectId: ProjectId,
@@ -467,20 +548,30 @@ export function resolveQuotaFallbackModelSelection(
   const taskClass = options?.taskClass;
   const poolHealth = options?.poolHealth;
   const failedDriver = resolveDriver(settings, failedSelection.instanceId);
+  const isVisual = isVisualTaskClass(taskClass);
+  const failedIsFable = isFableModel(failedSelection.model);
 
   const configured = settings.fallbackModelSelection;
   if (configured !== null) {
-    if (modelSelectionsEqual(configured, failedSelection)) {
-      return null;
-    }
-    const driver = resolveDriver(settings, configured.instanceId);
     if (
-      !isOptInOnlyFallbackModel(configured.model) &&
-      resolveProjectProviderInstanceEnabled(settings, projectId, configured.instanceId) &&
-      isCandidateAllowedForTaskClass(driver, taskClass) &&
-      isCandidateHealthy(driver, poolHealth, true)
+      modelSelectionsEqual(configured, failedSelection) ||
+      sameProviderModel(configured, failedSelection)
     ) {
-      return configured;
+      if (!isVisual && !failedIsFable) {
+        return null;
+      }
+    } else {
+      const driver = resolveDriver(settings, configured.instanceId);
+      if (
+        !isOptInOnlyFallbackModel(configured.model) &&
+        resolveProjectProviderInstanceEnabled(settings, projectId, configured.instanceId) &&
+        isCandidateAllowedForFallback(driver, configured.model, failedSelection, taskClass) &&
+        isCandidateHealthy(driver, poolHealth, true, configured.model)
+      ) {
+        return failedIsFable && driver === CLAUDE_DRIVER
+          ? applyFailedEffortToClaudeFallback(configured, failedSelection, isLaneThread)
+          : configured;
+      }
     }
   }
 
@@ -492,37 +583,61 @@ export function resolveQuotaFallbackModelSelection(
     : (options?.fallbackChain?.chain ?? options?.fallbackChain?.laneChain ?? mappedChain);
 
   if (chainEntries !== undefined) {
-    const visual = isVisualTaskClass(taskClass);
     for (const entry of chainEntries) {
       if (entry.target === false) continue;
       const candidate = entry.modelSelection;
       if (isOptInOnlyFallbackModel(candidate.model)) continue;
-      if (modelSelectionsEqual(candidate, failedSelection)) continue;
-      if (!visual && candidate.instanceId === failedSelection.instanceId) continue;
+      if (
+        modelSelectionsEqual(candidate, failedSelection) ||
+        sameProviderModel(candidate, failedSelection)
+      ) {
+        continue;
+      }
+      if (!isVisual && !failedIsFable && candidate.instanceId === failedSelection.instanceId) {
+        continue;
+      }
       if (!resolveProjectProviderInstanceEnabled(settings, projectId, candidate.instanceId)) {
         continue;
       }
       const driver = resolveDriver(settings, candidate.instanceId);
-      if (!isCandidateAllowedForTaskClass(driver, taskClass)) continue;
-      if (!isCandidateHealthy(driver, poolHealth, false)) continue;
+      if (!isCandidateAllowedForFallback(driver, candidate.model, failedSelection, taskClass)) {
+        continue;
+      }
+      if (!isCandidateHealthy(driver, poolHealth, false, candidate.model)) continue;
+      if (
+        (failedIsFable || isVisual) &&
+        failedDriver === CLAUDE_DRIVER &&
+        driver === CLAUDE_DRIVER
+      ) {
+        const instanceId = resolveProjectProviderInstanceEnabled(
+          settings,
+          projectId,
+          failedSelection.instanceId,
+        )
+          ? failedSelection.instanceId
+          : candidate.instanceId;
+        return applyFailedEffortToClaudeFallback(
+          { ...candidate, instanceId },
+          failedSelection,
+          isLaneThread,
+        );
+      }
       return candidate;
     }
   }
 
-  const isVisual = isVisualTaskClass(taskClass);
-
-  if (isVisual) {
+  if (isVisual || failedIsFable) {
     const claudeInstanceId = findEnabledInstance(settings, projectId, CLAUDE_DRIVER, [
       failedSelection.instanceId,
       "claudeAgent",
     ]);
-    if (claudeInstanceId === undefined || !isCandidateHealthy(CLAUDE_DRIVER, poolHealth, false)) {
+    if (claudeInstanceId === undefined) {
       return null;
     }
-    const model =
-      failedSelection.model === DEFAULT_CLAUDE_FALLBACK_MODEL
-        ? SECONDARY_CLAUDE_FALLBACK_MODEL
-        : DEFAULT_CLAUDE_FALLBACK_MODEL;
+    const model = failedIsFable ? SECONDARY_CLAUDE_FALLBACK_MODEL : DEFAULT_CLAUDE_FALLBACK_MODEL;
+    if (!isCandidateHealthy(CLAUDE_DRIVER, poolHealth, false, model)) {
+      return null;
+    }
     const fallback: ModelSelection = {
       instanceId: claudeInstanceId,
       model,
@@ -534,7 +649,10 @@ export function resolveQuotaFallbackModelSelection(
         { id: "fastMode", value: false },
       ],
     };
-    return modelSelectionsEqual(fallback, failedSelection) ? null : fallback;
+    return sameProviderModel(fallback, failedSelection) ||
+      modelSelectionsEqual(fallback, failedSelection)
+      ? null
+      : fallback;
   }
 
   if (failedDriver !== CLAUDE_DRIVER) {
@@ -545,17 +663,29 @@ export function resolveQuotaFallbackModelSelection(
       ["claudeAgent"],
       failedSelection.instanceId,
     );
-    if (claudeInstanceId !== undefined && isCandidateHealthy(CLAUDE_DRIVER, poolHealth, false)) {
-      const fallback: ModelSelection = {
-        instanceId: claudeInstanceId,
-        model: DEFAULT_CLAUDE_FALLBACK_MODEL,
-        options: [
-          { id: "effort", value: isLaneThread ? "medium" : "high" },
-          { id: "fastMode", value: false },
-        ],
-      };
-      if (!modelSelectionsEqual(fallback, failedSelection)) {
-        return fallback;
+    if (claudeInstanceId !== undefined) {
+      const claudeModel = isCandidateHealthy(
+        CLAUDE_DRIVER,
+        poolHealth,
+        false,
+        DEFAULT_CLAUDE_FALLBACK_MODEL,
+      )
+        ? DEFAULT_CLAUDE_FALLBACK_MODEL
+        : isCandidateHealthy(CLAUDE_DRIVER, poolHealth, false, SECONDARY_CLAUDE_FALLBACK_MODEL)
+          ? SECONDARY_CLAUDE_FALLBACK_MODEL
+          : null;
+      if (claudeModel !== null) {
+        const fallback: ModelSelection = {
+          instanceId: claudeInstanceId,
+          model: claudeModel,
+          options: [
+            { id: "effort", value: isLaneThread ? "medium" : "high" },
+            { id: "fastMode", value: false },
+          ],
+        };
+        if (!modelSelectionsEqual(fallback, failedSelection)) {
+          return fallback;
+        }
       }
     }
   }
