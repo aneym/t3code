@@ -339,7 +339,8 @@ const signMacArchiveContents = Effect.fn("signMacArchiveContents")(function* (in
         entry.endsWith(".node") ||
         entry.endsWith(".dylib") ||
         entry.endsWith("spawn-helper") ||
-        entry.endsWith("t3-resource-monitor"),
+        entry.endsWith("t3-resource-monitor") ||
+        entry.endsWith("t3-cli"),
     )
     .map((entry) => path.join(input.contentDir, entry));
 
@@ -522,6 +523,15 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   yield* fs.copyFile(builtExecutable, path.join(contentDir, executableName));
   yield* stageWebClient(webClient, path.join(contentDir, "client"));
   yield* fs.copy(resourceMonitorDir, path.join(contentDir, "resource-monitor"));
+  const nativeT3CliName = input.platform === "win" ? "t3-cli.exe" : "t3-cli";
+  const nativeT3CliPath = path.join(repoRoot, "native/t3-cli/target/release", nativeT3CliName);
+  if (targetKey === hostKey && (yield* fs.exists(nativeT3CliPath))) {
+    const stagedT3Cli = path.join(contentDir, nativeT3CliName);
+    yield* fs.copyFile(nativeT3CliPath, stagedT3Cli);
+    if (input.platform !== "win") {
+      yield* fs.chmod(stagedT3Cli, 0o755);
+    }
+  }
   yield* stageRuntimeExternals({
     repoRoot,
     stageDir: contentDir,

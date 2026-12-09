@@ -1,5 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off
 
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import {
   type ChatAttachment,
   type ModelSelection,
@@ -604,6 +608,31 @@ interface AcpMcpContext {
   readonly authorization?: string;
 }
 
+function resolveNativeAcpMcpInvocation(self: SelfInvocation): SelfInvocation {
+  if (process.env.VITEST && !process.env.T3_CLI_NATIVE_BINARY) {
+    return self;
+  }
+  const binaryName = self.command.toLowerCase().endsWith(".exe") ? "t3-cli.exe" : "t3-cli";
+  const candidates: Array<string> = [];
+  const explicit = process.env.T3_CLI_NATIVE_BINARY?.trim();
+  if (explicit) {
+    candidates.push(explicit);
+  }
+  const selfDir = NodePath.dirname(self.command);
+  candidates.push(NodePath.join(selfDir, binaryName));
+  const home = NodeOS.homedir();
+  if (home) {
+    candidates.push(NodePath.join(home, ".local", "bin", binaryName));
+  }
+  for (const candidate of candidates) {
+    try {
+      NodeFS.accessSync(candidate, NodeFS.constants.X_OK);
+      return { command: candidate, entrypoint: undefined };
+    } catch {}
+  }
+  return self;
+}
+
 function acpMcpContext(
   session: McpProviderSession.McpProviderSessionConfig | undefined,
   self: SelfInvocation,
@@ -611,13 +640,14 @@ function acpMcpContext(
   if (session === undefined) {
     return { servers: [], acpServers: [] };
   }
+  const bridgeInvocation = resolveNativeAcpMcpInvocation(self);
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers; bridge through stdio instead.
   return {
     servers: [
       {
         name: "t3-code",
-        command: self.command,
-        args: [...selfInvocationArgs(self, ["acp-mcp-bridge"])],
+        command: bridgeInvocation.command,
+        args: [...selfInvocationArgs(bridgeInvocation, ["acp-mcp-bridge"])],
         env: [
           { name: "ELECTRON_RUN_AS_NODE", value: "1" },
           { name: "T3_ACP_MCP_ENDPOINT", value: session.endpoint },
@@ -631,8 +661,10 @@ function acpMcpContext(
     processEnvironment: {
       T3_ACP_MCP_ENDPOINT: session.endpoint,
       T3_ACP_MCP_AUTHORIZATION: session.authorizationHeader,
-      T3_ACP_MCP_NODE: self.command,
-      ...(self.entrypoint === undefined ? {} : { T3_ACP_MCP_ENTRYPOINT: self.entrypoint }),
+      T3_ACP_MCP_NODE: bridgeInvocation.command,
+      ...(bridgeInvocation.entrypoint === undefined
+        ? {}
+        : { T3_ACP_MCP_ENTRYPOINT: bridgeInvocation.entrypoint }),
     },
   };
 }
