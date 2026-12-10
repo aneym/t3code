@@ -1,4 +1,5 @@
 import * as NodeOS from "node:os";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -8,6 +9,7 @@ import {
   ProviderInstanceId,
   resolveProjectProviderInstanceEnabled,
   type ModelSelection,
+  type OrchestrationV2Run,
   type ProjectId,
   type ServerSettings,
 } from "@t3tools/contracts";
@@ -90,6 +92,45 @@ export interface LoadQuotaFallbackContextOptions {
 
 export function isQuotaFallbackMessageId(messageId: string | null | undefined): boolean {
   return typeof messageId === "string" && messageId.startsWith(QUOTA_FALLBACK_MESSAGE_PREFIX);
+}
+
+export function activeQuotaFallbackModelSelection(
+  runs: ReadonlyArray<
+    Pick<
+      OrchestrationV2Run,
+      "ordinal" | "status" | "stopReason" | "userMessageId" | "modelSelection"
+    >
+  >,
+  pinnedSelection: ModelSelection,
+): ModelSelection | null {
+  const executed = runs
+    .filter((run) => run.status !== "queued" && run.status !== "cancelled")
+    .toSorted((left, right) => left.ordinal - right.ordinal);
+  const latest = executed.at(-1);
+  if (latest === undefined || latest.status === "failed") return null;
+  if (modelSelectionsEqual(latest.modelSelection, pinnedSelection)) return null;
+
+  let sawQuotaFallbackMessage = false;
+  let index = executed.length - 1;
+  while (index >= 0) {
+    const candidate = executed[index]!;
+    if (!modelSelectionsEqual(candidate.modelSelection, latest.modelSelection)) break;
+    if (isQuotaFallbackMessageId(candidate.userMessageId)) {
+      sawQuotaFallbackMessage = true;
+    }
+    index -= 1;
+  }
+
+  if (!sawQuotaFallbackMessage || index < 0) return null;
+  const preceding = executed[index]!;
+  if (
+    preceding.status === "failed" &&
+    preceding.stopReason === "quota_exceeded" &&
+    modelSelectionsEqual(preceding.modelSelection, pinnedSelection)
+  ) {
+    return latest.modelSelection;
+  }
+  return null;
 }
 
 export function isCodexPoolHealthy(codex: CodexPoolHealth | undefined): boolean {
@@ -344,7 +385,7 @@ function parseCodexPoolHealth(raw: unknown, telemetry?: unknown): CodexPoolHealt
   };
 }
 
-function parseClaudePoolHealth(raw: unknown): ClaudePoolHealth | undefined {
+function parseClaudePoolHealth(raw: unknown, nowMs: number): ClaudePoolHealth | undefined {
   const root = asRecord(raw);
   if (root === null) return undefined;
   const summary = asRecord(root.pool_summary);
@@ -357,7 +398,6 @@ function parseClaudePoolHealth(raw: unknown): ClaudePoolHealth | undefined {
     let countedUsable = 0;
     let countedFableUsable = 0;
     let sawFableReading = false;
-    const nowMs = Date.now();
     for (const item of root.accounts_now) {
       const account = asRecord(item);
       if (account?.usable_now !== true) continue;
@@ -452,9 +492,10 @@ export const loadQuotaFallbackContext = Effect.fn("orchestrationV2.loadQuotaFall
       readJsonFile(fileSystem, path.join(exportDir, "gemini.json")),
     ]);
 
+    const nowMs = yield* Clock.currentTimeMillis;
     const fallbackChain = parseQuotaFallbackChainConfig(rawChain);
     const codex = parseCodexPoolHealth(rawCodex, rawTelemetry);
-    const claude = parseClaudePoolHealth(rawHeadroom);
+    const claude = parseClaudePoolHealth(rawHeadroom, nowMs);
     const gemini = parseGeminiPoolHealth(rawGemini);
 
     return {

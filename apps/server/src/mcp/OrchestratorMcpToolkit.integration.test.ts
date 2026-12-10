@@ -606,6 +606,18 @@ describe("orchestrator MCP toolkit", () => {
             afterRead.subagents.find((task) => task.id === queuedFollowup.taskId)
               ?.completionDelivery?.state,
           ).toBe("acknowledged");
+
+          const geminiDriverCall = yield* invoke("delegate_task", {
+            task: "Verify driverKind hint",
+            target: { driverKind: "gemini" },
+          });
+          expect(geminiDriverCall.isError).toBe(true);
+          const geminiErrorText = geminiDriverCall.content
+            .map((entry) => (entry.type === "text" ? entry.text : ""))
+            .join("\n");
+          const geminiFailure = JSON.parse(geminiErrorText) as { code?: string; message?: string };
+          expect(geminiFailure.code).toBe("invalid_request");
+          expect(geminiFailure.message).toContain('Use driverKind: "antigravity"');
         }).pipe(Effect.provide(layerTest));
       }),
     ),

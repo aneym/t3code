@@ -215,6 +215,7 @@ import {
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import { classifyInterruptStopReason } from "./RunStopReason.ts";
 import {
+  activeQuotaFallbackModelSelection,
   isQuotaFallbackMessageId,
   loadQuotaFallbackContext,
   QUOTA_FALLBACK_MESSAGE_PREFIX,
@@ -676,7 +677,8 @@ function queuedRunModelSelection(
 ): ModelSelection {
   const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
   return followsCurrentConversation(message, projection)
-    ? projection.thread.modelSelection
+    ? (activeQuotaFallbackModelSelection(projection.runs, projection.thread.modelSelection) ??
+        projection.thread.modelSelection)
     : run.modelSelection;
 }
 
@@ -5433,7 +5435,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ]);
       projection = yield* getProjectionWithPendingEvents(command.threadId, events);
     }
-    const modelSelection = command.modelSelection ?? projection.thread.modelSelection;
+    const activeFallbackSelection =
+      command.modelSelection === undefined
+        ? activeQuotaFallbackModelSelection(projection.runs, projection.thread.modelSelection)
+        : null;
+    const modelSelection =
+      command.modelSelection ?? activeFallbackSelection ?? projection.thread.modelSelection;
     let dispatchMode = resolveMessageDispatchIntent(
       projection,
       command.dispatchMode,
@@ -6053,6 +6060,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     if (
       !isQuotaFallbackMessageId(command.messageId) &&
+      activeFallbackSelection === null &&
       (!modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
         projection.thread.providerInstanceId !== modelSelection.instanceId)
     ) {
@@ -9338,7 +9346,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       events,
       effects,
       projection,
-      modelSelection: projection.thread.modelSelection,
+      modelSelection:
+        activeQuotaFallbackModelSelection(projection.runs, projection.thread.modelSelection) ??
+        projection.thread.modelSelection,
       targetRunId: command.targetRunId,
       messageId: queuedMessage.id,
       text: queuedMessage.text,

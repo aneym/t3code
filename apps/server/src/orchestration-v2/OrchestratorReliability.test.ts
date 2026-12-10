@@ -42,6 +42,7 @@ import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderTurnStartServiceTestkit from "./ProviderTurnStartService.testkit.ts";
 import {
+  activeQuotaFallbackModelSelection,
   isCodexPoolHealthy,
   isQuotaFallbackMessageId,
   loadQuotaFallbackContext,
@@ -886,6 +887,71 @@ describe("QuotaFallback", () => {
     );
     assert.isTrue(isQuotaFallbackMessageId(`${QUOTA_FALLBACK_MESSAGE_PREFIX}run:1`));
     assert.isFalse(isQuotaFallbackMessageId("message:regular"));
+  });
+
+  it("keeps follow-up turns on the active quota fallback instead of bouncing back to the rate-limited pinned model", () => {
+    const fableSelection: ModelSelection = {
+      instanceId: claudeInstanceId,
+      model: "claude-fable-5-2",
+      options: [
+        { id: "effort", value: "medium" },
+        { id: "fastMode", value: false },
+      ],
+    };
+    const opusSelection: ModelSelection = {
+      instanceId: claudeInstanceId,
+      model: "claude-opus-5-5",
+      options: [
+        { id: "effort", value: "medium" },
+        { id: "fastMode", value: false },
+      ],
+    };
+    const failedFableRun = {
+      ordinal: 1,
+      status: "failed" as const,
+      stopReason: "quota_exceeded" as const,
+      userMessageId: MessageId.make("message:initial"),
+      modelSelection: fableSelection,
+    };
+    const fallbackOpusRun = {
+      ordinal: 2,
+      status: "completed" as const,
+      userMessageId: MessageId.make(`${QUOTA_FALLBACK_MESSAGE_PREFIX}run:1`),
+      modelSelection: opusSelection,
+    };
+    assert.deepEqual(
+      activeQuotaFallbackModelSelection([failedFableRun, fallbackOpusRun], fableSelection),
+      opusSelection,
+    );
+    const followUpOpusRun = {
+      ordinal: 3,
+      status: "completed" as const,
+      userMessageId: MessageId.make("message:follow-up"),
+      modelSelection: opusSelection,
+    };
+    assert.deepEqual(
+      activeQuotaFallbackModelSelection(
+        [failedFableRun, fallbackOpusRun, followUpOpusRun],
+        fableSelection,
+      ),
+      opusSelection,
+    );
+    assert.isNull(
+      activeQuotaFallbackModelSelection(
+        [
+          failedFableRun,
+          { ...fallbackOpusRun, status: "failed" as const, stopReason: "quota_exceeded" as const },
+        ],
+        fableSelection,
+      ),
+    );
+    assert.isNull(
+      activeQuotaFallbackModelSelection([failedFableRun, fallbackOpusRun], {
+        instanceId: agyInstanceId,
+        model: "gemini-4-neon",
+        options: [],
+      }),
+    );
   });
 
   it("preserves role and taskClass in preserveRunRecordedFields", () => {

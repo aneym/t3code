@@ -88,7 +88,7 @@ function tool(
   return { displayName, labels, icon, summaryAction };
 }
 
-const T3_MCP_SERVER_ALIASES = new Set(["t3-code", "t3_code", "t3code"]);
+const T3_MCP_SERVER_ALIASES = new Set(["t3-code", "t3_code", "t3code", "t3"]);
 
 const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   link_pull_request: tool(
@@ -387,7 +387,7 @@ function resolveT3McpToolName(value: string): string | null {
       : null;
   }
 
-  const namespaceMatch = /^(?<server>t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
+  const namespaceMatch = /^(?<server>t3-code|t3_code|t3code|t3)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
     label,
   );
   if (namespaceMatch?.groups) {
@@ -406,9 +406,30 @@ function resolveT3McpToolName(value: string): string | null {
   return longest;
 }
 
-export function resolveT3McpToolId(toolName: string | null | undefined): string | null {
+function resolveT3McpToolCall(
+  toolName: string | null | undefined,
+  input?: unknown,
+): { readonly name: string; readonly input: unknown } | null {
   const name = toolName == null ? null : resolveT3McpToolName(toolName);
-  return name !== null && Object.hasOwn(T3_MCP_TOOLS, name) ? name : null;
+  if (name === "tool_call") {
+    const fields = asSummaryInput(input);
+    const delegatedName = fields?.name;
+    if (typeof delegatedName === "string") {
+      const unwrapped = resolveT3McpToolName(delegatedName);
+      if (unwrapped !== null && Object.hasOwn(T3_MCP_TOOLS, unwrapped)) {
+        return { name: unwrapped, input: fields?.arguments };
+      }
+    }
+    return null;
+  }
+  return name !== null && Object.hasOwn(T3_MCP_TOOLS, name) ? { name, input } : null;
+}
+
+export function resolveT3McpToolId(
+  toolName: string | null | undefined,
+  input?: unknown,
+): string | null {
+  return resolveT3McpToolCall(toolName, input)?.name ?? null;
 }
 
 type SummaryInput = Readonly<Record<string, unknown>>;
@@ -432,13 +453,13 @@ export function resolveT3McpToolDefinition(
   toolName: string | null | undefined,
   input?: unknown,
 ): T3McpToolDefinition | null {
-  const name = toolName == null ? null : resolveT3McpToolName(toolName);
-  if (name === null || !Object.hasOwn(T3_MCP_TOOLS, name)) return null;
-  const action = asSummaryInput(input)?.action;
-  const actionTool = typeof action === "string" ? ACTION_TOOLS[name]?.(action) : undefined;
+  const resolved = resolveT3McpToolCall(toolName, input);
+  if (resolved === null) return null;
+  const action = asSummaryInput(resolved.input)?.action;
+  const actionTool = typeof action === "string" ? ACTION_TOOLS[resolved.name]?.(action) : undefined;
   return actionTool !== undefined && Object.hasOwn(T3_MCP_TOOLS, actionTool)
     ? T3_MCP_TOOLS[actionTool]!
-    : T3_MCP_TOOLS[name]!;
+    : T3_MCP_TOOLS[resolved.name]!;
 }
 
 /** Tools whose summary depends on which fields a call sets. */
@@ -455,10 +476,11 @@ export function resolveT3McpSummaryAction(
   toolName: string | null | undefined,
   input: unknown,
 ): T3McpToolSummaryAction | null {
+  const resolved = resolveT3McpToolCall(toolName, input);
   const definition = resolveT3McpToolDefinition(toolName, input);
-  if (definition === null) return null;
-  const summarize = ACTION_SUMMARIES[resolveT3McpToolName(toolName!) ?? ""];
-  const fields = asSummaryInput(input);
+  if (resolved === null || definition === null) return null;
+  const summarize = ACTION_SUMMARIES[resolved.name];
+  const fields = asSummaryInput(resolved.input);
   return (fields && summarize?.(fields)) ?? definition.summaryAction;
 }
 

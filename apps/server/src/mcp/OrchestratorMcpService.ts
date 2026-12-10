@@ -1206,6 +1206,12 @@ const make = Effect.gen(function* () {
           orchestrationCapableInstanceIds.has(provider.instanceId),
       );
       if (candidates.length === 0) {
+        if (requestedDriver.toLowerCase() === "gemini") {
+          return yield* failure(
+            "invalid_request",
+            `Unknown driverKind "${requestedDriver}". Use driverKind: "antigravity" (or pass a providerInstanceId from orchestrator_capabilities).`,
+          );
+        }
         return yield* failure(
           "provider_unavailable",
           `No V2 provider adapter is registered for driver ${requestedDriver}.`,
@@ -1254,7 +1260,9 @@ const make = Effect.gen(function* () {
     if (requestedDriver !== undefined && provider.driver !== requestedDriver) {
       return yield* failure(
         "invalid_request",
-        `Provider instance ${instanceId} uses driver ${provider.driver}, not ${requestedDriver}.`,
+        requestedDriver.toLowerCase() === "gemini"
+          ? `Provider instance ${instanceId} uses driver ${provider.driver}, not ${requestedDriver}. Use driverKind: "antigravity".`
+          : `Provider instance ${instanceId} uses driver ${provider.driver}, not ${requestedDriver}.`,
       );
     }
     const constraints = providerConstraints(

@@ -122,13 +122,16 @@ describe("htmlRenderFromToolItem", () => {
   const result = { htmlRender: reference, message: "Rendered above your reply." };
 
   it("reads the reference from each provider's result envelope", () => {
-    for (const [toolName, output] of [
-      ["mcp__t3-code__html_render", [{ type: "text", text: JSON.stringify(result) }]],
-      ["t3-code.html_render", { structuredContent: result, content: [] }],
-      ["t3-code-thread_1_html_render", JSON.stringify(result)],
-      ["html_render", result],
+    for (const [toolName, output, input] of [
+      ["mcp__t3-code__html_render", [{ type: "text", text: JSON.stringify(result) }], undefined],
+      ["mcp__t3__html_render", [{ type: "text", text: JSON.stringify(result) }], undefined],
+      ["t3-code.html_render", { structuredContent: result, content: [] }, undefined],
+      ["t3.html_render", JSON.stringify(result), undefined],
+      ["t3-code-thread_1_html_render", JSON.stringify(result), undefined],
+      ["t3-code.tool_call", JSON.stringify(result), { name: "html_render", arguments: {} }],
+      ["html_render", result, undefined],
     ] as const) {
-      expect(htmlRenderFromToolItem({ toolName, output })).toEqual(reference);
+      expect(htmlRenderFromToolItem({ toolName, input, output })).toEqual(reference);
     }
   });
 });
