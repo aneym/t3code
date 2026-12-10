@@ -64,6 +64,7 @@ export interface DraftState {
   readonly scheduleMode: ScheduleMode;
   readonly intervalMinutes: string;
   readonly timeOfDay: string;
+  readonly tz?: string;
   readonly onceAt: string;
   readonly weekdays: ReadonlySet<number>;
   readonly projectId: string;
@@ -194,6 +195,7 @@ export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedul
     type: "fixed_time",
     timeOfDay: draft.timeOfDay || "09:00",
     ...(selectedEveryDay ? {} : { weekdays: [...draft.weekdays].toSorted() }),
+    ...(draft.tz ? { tz: draft.tz } : {}),
   };
 }
 
@@ -214,6 +216,7 @@ export function taskToDraft(task: ScheduledTask): DraftState {
       schedule.type === "interval" ? String(Math.max(1, schedule.everyMs / 60_000)) : "15",
     onceAt: schedule.type === "once" ? schedule.at : "",
     timeOfDay: schedule.type === "fixed_time" ? schedule.timeOfDay : "09:00",
+    ...(schedule.type === "fixed_time" && schedule.tz ? { tz: schedule.tz } : {}),
     weekdays,
     projectId: task.projectId,
     threadId: task.threadId ?? "",

@@ -20,6 +20,27 @@ describe("ScheduledTaskSchedule", () => {
     }
   });
 
+  it("validates optional IANA tz on fixed_time schedules", () => {
+    const withTz = {
+      type: "fixed_time",
+      timeOfDay: "09:00",
+      weekdays: [1, 2, 3, 4, 5],
+      tz: "America/New_York",
+    } as const;
+    expect(decodeSchedule(encodeUpsertSchedule(withTz))).toEqual(withTz);
+    expect(
+      decodeUpsertSchedule({ type: "fixed_time", timeOfDay: "08:30", tz: "Europe/Berlin" }),
+    ).toEqual({ type: "fixed_time", timeOfDay: "08:30", tz: "Europe/Berlin" });
+    expect(decodeUpsertSchedule({ type: "fixed_time", timeOfDay: "08:30", tz: "UTC" })).toEqual({
+      type: "fixed_time",
+      timeOfDay: "08:30",
+      tz: "UTC",
+    });
+    for (const tz of ["", "   ", "Mars/Phobos", "EST+99"]) {
+      expect(() => decodeUpsertSchedule({ type: "fixed_time", timeOfDay: "09:00", tz })).toThrow();
+    }
+  });
+
   it("keeps legacy sub-minute persisted schedules readable", () => {
     expect(
       decodeSchedule({

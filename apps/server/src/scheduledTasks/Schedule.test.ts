@@ -37,6 +37,37 @@ describe("scheduled task schedule calculation", () => {
     },
   );
 
+  it("honors explicit IANA tz without drifting into server local zone", () => {
+    const berlinFrom = DateTime.makeZonedUnsafe("2026-07-01T10:00:00.000Z", {
+      timeZone: "Europe/Berlin",
+    });
+    const next = nextScheduledRunAt(
+      { type: "fixed_time", timeOfDay: "09:00", tz: "America/New_York" },
+      berlinFrom,
+    );
+    expect(next && DateTime.formatIso(DateTime.toUtc(next))).toBe("2026-07-01T13:00:00.000Z");
+  });
+
+  it("adjusts UTC instant across DST transitions for explicit IANA tz", () => {
+    const beforeSpringForward = DateTime.makeZonedUnsafe("2026-03-07T15:00:00.000Z", {
+      timeZone: "Europe/Berlin",
+    });
+    const nextEdt = nextScheduledRunAt(
+      { type: "fixed_time", timeOfDay: "09:00", tz: "America/New_York" },
+      beforeSpringForward,
+    );
+    expect(nextEdt && DateTime.formatIso(DateTime.toUtc(nextEdt))).toBe("2026-03-08T13:00:00.000Z");
+
+    const beforeFallBack = DateTime.makeZonedUnsafe("2026-10-31T15:00:00.000Z", {
+      timeZone: "Europe/Berlin",
+    });
+    const nextEst = nextScheduledRunAt(
+      { type: "fixed_time", timeOfDay: "09:00", tz: "America/New_York" },
+      beforeFallBack,
+    );
+    expect(nextEst && DateTime.formatIso(DateTime.toUtc(nextEst))).toBe("2026-11-01T14:00:00.000Z");
+  });
+
   it("compares schedules structurally", () => {
     expect(
       isSameSchedule(
@@ -90,6 +121,24 @@ describe("scheduled task schedule calculation", () => {
       isSameSchedule(
         { type: "fixed_time", timeOfDay: "09:00" },
         { type: "fixed_time", timeOfDay: "09:30" },
+      ),
+    ).toBe(false);
+    expect(
+      isSameSchedule(
+        { type: "fixed_time", timeOfDay: "09:00", tz: "America/New_York" },
+        { type: "fixed_time", timeOfDay: "09:00", tz: "America/New_York" },
+      ),
+    ).toBe(true);
+    expect(
+      isSameSchedule(
+        { type: "fixed_time", timeOfDay: "09:00", tz: "America/New_York" },
+        { type: "fixed_time", timeOfDay: "09:00", tz: "Europe/Berlin" },
+      ),
+    ).toBe(false);
+    expect(
+      isSameSchedule(
+        { type: "fixed_time", timeOfDay: "09:00", tz: "America/New_York" },
+        { type: "fixed_time", timeOfDay: "09:00" },
       ),
     ).toBe(false);
     expect(

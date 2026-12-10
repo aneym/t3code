@@ -54,6 +54,7 @@ export function scheduledTaskDefaultModel(
 export type ScheduleDraft = {
   readonly mode: "once" | "fixed_time" | "interval" | "webhook";
   readonly timeOfDay: string;
+  readonly tz?: string;
   readonly onceAt: string;
   readonly weekdays: ReadonlyArray<number>;
   readonly intervalMinutes: string;
@@ -90,6 +91,7 @@ export function scheduleDraftForTask(task: Pick<ScheduledTask, "schedule">): Sch
       return {
         ...DEFAULT_SCHEDULE,
         timeOfDay: task.schedule.timeOfDay,
+        ...(task.schedule.tz ? { tz: task.schedule.tz } : {}),
         weekdays: task.schedule.weekdays?.length
           ? [...new Set(task.schedule.weekdays)].sort((a, b) => a - b)
           : [0, 1, 2, 3, 4, 5, 6],
@@ -185,6 +187,7 @@ export function scheduleFromDraft(draft: ScheduleDraft): ScheduledTaskUpsertSche
     type: "fixed_time",
     timeOfDay: draft.timeOfDay,
     ...(weekdays.length === 7 ? {} : { weekdays }),
+    ...(draft.tz ? { tz: draft.tz } : {}),
   };
 }
 

@@ -4,6 +4,7 @@ import {
   type ScheduledTaskSchedule,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 
 const MINUTE_MS = 60_000;
 
@@ -26,10 +27,17 @@ export function nextScheduledRunAt(
 
   const time = parseTimeOfDay(schedule.timeOfDay);
   if (time === null) return null;
+  const tz = schedule.tz?.trim();
+  let baseFrom = from;
+  if (tz) {
+    const zone = DateTime.zoneMakeNamed(tz);
+    if (Option.isNone(zone)) return null;
+    baseFrom = DateTime.setZone(from, zone.value);
+  }
   const weekdays =
     schedule.weekdays && schedule.weekdays.length > 0 ? new Set(schedule.weekdays) : null;
   for (let offset = 0; offset <= 7; offset += 1) {
-    const candidate = DateTime.setParts(DateTime.add(from, { days: offset }), {
+    const candidate = DateTime.setParts(DateTime.add(baseFrom, { days: offset }), {
       hour: time.hour,
       minute: time.minute,
       second: 0,
@@ -48,6 +56,10 @@ function weekdayKey(weekdays: ReadonlyArray<number> | undefined): string {
   return unique.join(",");
 }
 
+function timeZoneKey(tz: string | undefined): string {
+  return tz?.trim() ?? "";
+}
+
 export function isSameSchedule(a: ScheduledTaskSchedule, b: ScheduledTaskSchedule): boolean {
   if (a.type === "once") return b.type === "once" && Date.parse(a.at) === Date.parse(b.at);
   if (a.type === "interval") {
@@ -63,7 +75,8 @@ export function isSameSchedule(a: ScheduledTaskSchedule, b: ScheduledTaskSchedul
     bTime !== null &&
     aTime.hour === bTime.hour &&
     aTime.minute === bTime.minute &&
-    weekdayKey(a.weekdays) === weekdayKey(b.weekdays)
+    weekdayKey(a.weekdays) === weekdayKey(b.weekdays) &&
+    timeZoneKey(a.tz) === timeZoneKey(b.tz)
   );
 }
 

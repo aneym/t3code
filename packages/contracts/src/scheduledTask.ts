@@ -20,7 +20,22 @@ import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 
 const TimeOfDay = TrimmedNonEmptyString.check(
   Schema.isPattern(/^([01]?\d|2[0-3]):([0-5]\d)$/),
-).annotate({ description: "Local time as HH:MM, such as 09:30." });
+).annotate({ description: "Wall-clock time as HH:MM, such as 09:30." });
+
+function isValidIanaTimeZone(value: string): boolean {
+  try {
+    return (
+      new Intl.DateTimeFormat("en-US", { timeZone: value }).resolvedOptions().timeZone.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+const IanaTimeZone = TrimmedNonEmptyString.check(Schema.makeFilter(isValidIanaTimeZone)).annotate({
+  description:
+    "Optional IANA time zone (e.g. America/New_York, Europe/Berlin, UTC). Defaults to the server local time zone.",
+});
 
 export const MIN_SCHEDULED_TASK_INTERVAL_MS = 60_000;
 
@@ -53,6 +68,7 @@ const ScheduledTaskFixedTimeSchedule = Schema.Struct({
       description: "Default: every day.",
     }),
   ),
+  tz: Schema.optional(IanaTimeZone),
 });
 
 const ScheduledTaskWebhookSignatureFields = {
