@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "updatedAt": "2026-10-28T08:10:39Z",
+  "updatedAt": "2026-12-11T22:50:00Z",
   "compatibility": [
     {
       "driver": "codex",
       "t3CodeRange": ">=0.0.44",
-      "recommendedRange": ">=0.159.0",
+      "recommendedRange": ">=0.177.1",
       "ranges": [
         { "range": ">=0.156.0", "status": "supported" },
         { "range": ">=0.149.0 <0.156.0", "status": "unsupported" },
@@ -112,6 +112,9 @@
   ],
   "currentModels": {
     "codex": [
+      "gpt-6.3-astra",
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
       "gpt-6-astra",
       "gpt-6.1-sol",
       "gpt-6-luna",
@@ -125,6 +128,24 @@
     "codex": {
       "profiles": {},
       "models": [
+        {
+          "slug": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra",
+          "status": "current",
+          "adapter": { "codex": { "minVersion": "0.166.0" } }
+        },
+        {
+          "slug": "gpt-6.2-astra",
+          "name": "GPT-6.2 Astra",
+          "status": "current",
+          "adapter": { "codex": { "minVersion": "0.160.0" } }
+        },
+        {
+          "slug": "gpt-6.2-sol",
+          "name": "GPT-6.2 Sol",
+          "status": "current",
+          "adapter": { "codex": { "minVersion": "0.160.0" } }
+        },
         {
           "slug": "gpt-6.1-sol",
           "name": "GPT-6.1 Sol",

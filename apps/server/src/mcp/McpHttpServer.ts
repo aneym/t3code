@@ -1026,10 +1026,13 @@ const imageToolRegistration = <Tools extends Record<string, Tool.Any>, A, E, R, 
     Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)),
   );
 
-const layerHtmlToolkit = Layer.mergeAll(
-  toolkitRegistration(HtmlRenderToolkit, HtmlHandlers.layerRender),
-  imageToolRegistration(registerHtmlPreview(), HtmlHandlers.layerPreview),
-).pipe(Layer.provide(HtmlRender.layer));
+const layerHtmlToolkit = imageToolRegistration(
+  registerHtmlPreview(),
+  HtmlHandlers.layerPreview,
+).pipe(
+  Layer.provideMerge(toolkitRegistration(HtmlRenderToolkit, HtmlHandlers.layerRender)),
+  Layer.provide(HtmlRender.layer),
+);
 
 const layerPreviewStandardToolkitRegistration = toolkitRegistration(
   PreviewStandardToolkit,
@@ -1041,9 +1044,8 @@ const layerPreviewSnapshotRegistration = imageToolRegistration(
   PreviewHandlers.layerSnapshot,
 );
 
-export const layerPreviewToolkit = Layer.mergeAll(
-  layerPreviewStandardToolkitRegistration,
-  layerPreviewSnapshotRegistration,
+export const layerPreviewToolkit = layerPreviewSnapshotRegistration.pipe(
+  Layer.provideMerge(layerPreviewStandardToolkitRegistration),
 );
 
 export const layerOrchestratorToolkit = toolkitRegistration(
@@ -1089,9 +1091,8 @@ const layerDeviceScreenshotRegistration = imageToolRegistration(
   DeviceHandlers.layerScreenshot,
 );
 
-export const layerDeviceToolkit = Layer.mergeAll(
-  layerDeviceStandardToolkitRegistration,
-  layerDeviceScreenshotRegistration,
+export const layerDeviceToolkit = layerDeviceScreenshotRegistration.pipe(
+  Layer.provideMerge(layerDeviceStandardToolkitRegistration),
 );
 
 export const layerMcpTransport = McpServer.layerHttp({
@@ -1103,19 +1104,18 @@ export const layerMcpTransport = McpServer.layerHttp({
 }).pipe(Layer.provide(layerMcpAuthMiddleware));
 
 /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
-export const layerTools = Layer.mergeAll(
-  layerPreviewToolkit,
-  layerOrchestratorToolkit,
-  layerThreadToolkit.pipe(Layer.provide(ThreadConfiguration.toolkitLayer)),
-  toolkitRegistration(AgentToolkit, AgentHandlers.layer),
-  layerAttachmentToolkit,
-  layerProjectRegistration,
-  layerEnvironmentToolkit,
-  layerPreviewControlsRegistration,
-  layerWorktreeToolkitRegistration,
-  layerPullRequestsToolkit,
-  layerDeviceToolkit,
-  layerHtmlToolkit,
+export const layerTools = layerHtmlToolkit.pipe(
+  Layer.provideMerge(layerDeviceToolkit),
+  Layer.provideMerge(layerPullRequestsToolkit),
+  Layer.provideMerge(layerWorktreeToolkitRegistration),
+  Layer.provideMerge(layerPreviewControlsRegistration),
+  Layer.provideMerge(layerEnvironmentToolkit),
+  Layer.provideMerge(layerProjectRegistration),
+  Layer.provideMerge(layerAttachmentToolkit),
+  Layer.provideMerge(toolkitRegistration(AgentToolkit, AgentHandlers.layer)),
+  Layer.provideMerge(layerThreadToolkit.pipe(Layer.provide(ThreadConfiguration.toolkitLayer))),
+  Layer.provideMerge(layerOrchestratorToolkit),
+  Layer.provideMerge(layerPreviewToolkit),
 );
 
 export const layer = layerTools.pipe(Layer.provideMerge(layerMcpTransport));
