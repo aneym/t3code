@@ -163,8 +163,10 @@ function codexAccountEmail(account: CodexSchema.V2GetAccountResponse["account"])
   return account.email;
 }
 
-export function codexDefaultReasoningEffortOverride(model: string): "high" | undefined {
-  return /^gpt-6(?:[.-]|$)/.test(codexModelFamily(model)) ? "high" : undefined;
+export function codexDefaultReasoningEffortOverride(model: string): "medium" | "high" | undefined {
+  const family = codexModelFamily(model);
+  if (family === "gpt-6.3-astra") return "medium";
+  return /^gpt-6(?:[.-]|$)/.test(family) ? "high" : undefined;
 }
 
 export function mapCodexModelCapabilities(
