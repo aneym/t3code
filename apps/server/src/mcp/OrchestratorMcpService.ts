@@ -116,7 +116,10 @@ import {
 } from "./McpInvocationContext.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import {
-  assertVisualTaskTargetAllowed,
+  ASTRA_MODEL,
+  CODEX_INSTANCE,
+  assertDelegatedTaskTargetAllowed,
+  resolveDelegationTarget,
   interactionModeRank,
   resolveDelegatedTaskClass,
   resolveInteractionMode,
@@ -2304,15 +2307,38 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const requestedTarget = yield* resolveDelegationTarget(
+        input,
+        parent.thread.modelSelection,
+        Effect.gen(function* () {
+          const codex = providers.find((provider) => provider.instanceId === CODEX_INSTANCE);
+          if (
+            codex?.driver !== "codex" ||
+            !codex.models.some((model) => model.slug === ASTRA_MODEL)
+          ) {
+            return false;
+          }
+          const adapters = yield* loadOrchestrationCapableInstanceIds();
+          if (providerConstraints(codex, adapters.has(CODEX_INSTANCE)).length > 0) return false;
+          return (
+            isRetryOfAcceptedDelegation ||
+            (yield* threadManagement.isProviderInstanceEnabledForProject({
+              projectId: parent.thread.projectId,
+              instanceId: CODEX_INSTANCE,
+            }))
+          );
+        }),
+      );
       const target = yield* resolveTargetRechecking({
         parent,
-        target: input.target,
+        target: requestedTarget,
         providers,
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
       });
       const resolvedTaskClass = resolveDelegatedTaskClass(input, target.modelSelection);
       if (!isRetryOfAcceptedDelegation) {
-        yield* assertVisualTaskTargetAllowed(resolvedTaskClass, {
+        yield* assertDelegatedTaskTargetAllowed(resolvedTaskClass, {
+          options: target.modelSelection.options,
           driver: target.driver,
           providerInstanceId: target.modelSelection.instanceId,
           model: target.modelSelection.model,

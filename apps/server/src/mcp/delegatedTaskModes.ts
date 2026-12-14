@@ -4,6 +4,8 @@ import {
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpInteractionMode,
   type OrchestratorMcpRuntimeMode,
+  type OrchestratorMcpTarget,
+  ProviderInstanceId,
   type ProviderInteractionMode,
   type RuntimeMode,
 } from "@t3tools/contracts";
@@ -295,13 +297,49 @@ export function resolveDelegatedTaskClass(
   return roleToCanonicalTaskClass(input.role, effort);
 }
 
-export interface VisualTargetCheckInput {
+export const ASTRA_MODEL = "gpt-6.3-astra";
+export const CODEX_INSTANCE = ProviderInstanceId.make("codex");
+const NEON_MODEL = /^gemini-4-neon(?:-(?:low|medium|high|xhigh))?$/i;
+
+export function resolveDelegationTarget(
+  input: OrchestratorMcpDelegateTaskInput,
+  parent: ModelSelection,
+  astraAvailable: Effect.Effect<boolean, OrchestratorMcpFailure>,
+): Effect.Effect<OrchestratorMcpTarget | undefined, OrchestratorMcpFailure> {
+  const { target, role } = input;
+  if (
+    (target?.providerInstanceId !== undefined && target.model !== undefined) ||
+    (target?.providerInstanceId !== undefined && target.providerInstanceId !== CODEX_INSTANCE) ||
+    (target?.driverKind !== undefined && target.driverKind !== "codex") ||
+    (target?.model !== undefined && target.model !== ASTRA_MODEL) ||
+    (!NEON_MODEL.test(parent.model) && resolveDelegatedTaskClass(input) !== "visual_docs_ui")
+  ) {
+    return Effect.succeed(target);
+  }
+  return Effect.map(astraAvailable, (available) => {
+    if (!available) return target;
+    const effort = role === "implementation" || role === "review" ? "high" : "medium";
+    const options = target?.options;
+    return {
+      ...target,
+      providerInstanceId: CODEX_INSTANCE,
+      model: ASTRA_MODEL,
+      options:
+        options?.length === 0 || options?.some(({ id }) => id === "reasoningEffort")
+          ? options
+          : [...(options ?? []), { id: "reasoningEffort", value: effort }],
+    };
+  });
+}
+
+interface DelegatedTargetCheckInput {
+  readonly options?: ModelSelection["options"];
   readonly driver?: string | undefined;
   readonly providerInstanceId?: string | undefined;
   readonly model?: string | undefined;
 }
 
-function isClaudeVisualTarget(target: VisualTargetCheckInput): boolean {
+function isClaudeVisualTarget(target: DelegatedTargetCheckInput): boolean {
   const driver = target.driver?.trim();
   if (driver !== undefined && driver !== "" && driver !== "remote" && driver !== "claudeAgent") {
     return false;
@@ -320,11 +358,35 @@ function isClaudeVisualTarget(target: VisualTargetCheckInput): boolean {
   return true;
 }
 
-export function assertVisualTaskTargetAllowed(
+export function assertDelegatedTaskTargetAllowed(
   taskClass: CanonicalTaskClass,
-  target: VisualTargetCheckInput,
+  target: DelegatedTargetCheckInput,
 ): Effect.Effect<void, OrchestratorMcpFailure> {
-  if (taskClass !== "visual_docs_ui" || isClaudeVisualTarget(target)) {
+  if (
+    target.model &&
+    NEON_MODEL.test(target.model) &&
+    (/-x?high$/i.test(target.model) ||
+      target.options?.some(
+        ({ id, value }) =>
+          EFFORT_OPTION_IDS.has(id) &&
+          typeof value === "string" &&
+          HIGH_EFFORT_VALUES.has(value.trim().toLowerCase()),
+      ))
+  ) {
+    return Effect.fail(
+      new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message:
+          "Delegated Neon tasks cannot use high or xhigh effort. Use medium for coordination or gpt-6.3-astra for workers.",
+      }),
+    );
+  }
+  const astra =
+    target.model === ASTRA_MODEL &&
+    (target.driver === "codex" ||
+      ((!target.driver || target.driver === "remote") &&
+        target.providerInstanceId === CODEX_INSTANCE));
+  if (taskClass !== "visual_docs_ui" || astra || isClaudeVisualTarget(target)) {
     return Effect.void;
   }
   const targetDesc = [
@@ -337,7 +399,7 @@ export function assertVisualTaskTargetAllowed(
   return Effect.fail(
     new OrchestratorMcpFailure({
       code: "invalid_request",
-      message: `Task class "visual_docs_ui" requires a Claude target (routing invariant: visual_never_non_claude), got ${targetDesc || "non-Claude target"}. Pass target.driverKind="claudeAgent" with target.model="claude-fable-5-2" (fallback "claude-opus-5-5"), or set a non-visual role/taskClass if this task is not visual, UI, or share-page work.`,
+      message: `Task class "visual_docs_ui" requires gpt-6.3-astra on Codex or a Claude target such as claude-fable-5-2. Got ${targetDesc || "an unspecified target"}.`,
     }),
   );
 }

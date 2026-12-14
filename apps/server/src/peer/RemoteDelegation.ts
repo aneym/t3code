@@ -28,7 +28,10 @@ import type * as Tool from "effect/ai/Tool";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
-  assertVisualTaskTargetAllowed,
+  ASTRA_MODEL,
+  CODEX_INSTANCE,
+  assertDelegatedTaskTargetAllowed,
+  resolveDelegationTarget,
   resolveDelegatedTaskClass,
   resolveInteractionMode,
   resolveRuntimeMode,
@@ -214,10 +217,25 @@ const make = Effect.gen(function* () {
         });
       }
       const parentNodeId = parentRun.rootNodeId;
-      const { target } = input;
-      // The provider and model inherit as they do for a task here. Another
-      // provider there has no model to inherit, so the caller names one.
       const inherited = parent.thread.modelSelection;
+      const target =
+        (yield* resolveDelegationTarget(
+          input,
+          inherited,
+          Effect.suspend(() =>
+            forwarding.capabilities(scope, input.target.environmentId, { search: ASTRA_MODEL }),
+          ).pipe(
+            Effect.map(({ providers }) =>
+              providers.some(
+                (provider) =>
+                  provider.providerInstanceId === CODEX_INSTANCE &&
+                  provider.driverKind === "codex" &&
+                  provider.canRunCrossProviderChildTask &&
+                  provider.models.some(({ id }) => id === ASTRA_MODEL),
+              ),
+            ),
+          ),
+        )) ?? input.target;
       const instanceId = target.providerInstanceId ?? inherited.instanceId;
       const model =
         target.model ?? (instanceId === inherited.instanceId ? inherited.model : undefined);
@@ -236,7 +254,8 @@ const make = Effect.gen(function* () {
         model,
         ...(options === undefined ? {} : { options }),
       });
-      yield* assertVisualTaskTargetAllowed(taskClass, {
+      yield* assertDelegatedTaskTargetAllowed(taskClass, {
+        options,
         driver: target.driverKind,
         providerInstanceId: instanceId,
         model,
@@ -254,7 +273,7 @@ const make = Effect.gen(function* () {
           : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
       const projectId = yield* resolveRemoteProject(
         scope,
-        target.environmentId,
+        input.target.environmentId,
         parent.thread.projectId,
         target.projectId,
       );
@@ -265,7 +284,7 @@ const make = Effect.gen(function* () {
       const task = taskPrompt(input);
       const { launched, worktreeBase } = yield* worktrees.launch(
         scope,
-        target.environmentId,
+        input.target.environmentId,
         input.isolation === "worktree" ? parent.thread : undefined,
         {
           projectId,
@@ -283,7 +302,7 @@ const make = Effect.gen(function* () {
           },
         },
       );
-      const link = yield* links.get(target.environmentId).pipe(
+      const link = yield* links.get(input.target.environmentId).pipe(
         Effect.map(Option.getOrUndefined),
         Effect.orElseSucceed(() => undefined),
       );
@@ -291,9 +310,9 @@ const make = Effect.gen(function* () {
         `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(key)}`,
       );
       const remoteChild: OrchestrationV2RemoteTaskChild = {
-        environmentId: target.environmentId,
+        environmentId: input.target.environmentId,
         threadId: launched.threadId,
-        label: link?.label ?? target.environmentId,
+        label: link?.label ?? input.target.environmentId,
         ...(launched.runId === null ? {} : { runId: launched.runId }),
         ...(worktreeBase === undefined ? {} : { worktreeBase }),
       };

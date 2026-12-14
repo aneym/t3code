@@ -1,6 +1,8 @@
 import {
   type EnvironmentId,
   OrchestratorMcpFailure,
+  OrchestratorMcpCapabilitiesInput,
+  OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpEnvironmentLinksResult,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
@@ -56,6 +58,11 @@ export class PeerForwarding extends Context.Service<
       environmentId: EnvironmentId,
       params: Tool.Parameters<T>,
     ) => Effect.Effect<Tool.Success<T>, OrchestratorMcpFailure>;
+    readonly capabilities: (
+      scope: Scope,
+      environmentId: EnvironmentId,
+      input: OrchestratorMcpCapabilitiesInput,
+    ) => Effect.Effect<OrchestratorMcpCapabilitiesResult, OrchestratorMcpFailure>;
     /** `t3_thread_read` there. */
     readonly readThread: (
       scope: Scope,
@@ -280,6 +287,19 @@ const make = Effect.gen(function* () {
 
   return PeerForwarding.of({
     call,
+    capabilities: Effect.fn("PeerForwarding.capabilities")((scope, environmentId, input) =>
+      Effect.andThen(
+        requireEnabled,
+        forward<OrchestratorMcpCapabilitiesResult>(
+          scope,
+          "orchestrator_capabilities",
+          OrchestratorMcpCapabilitiesInput,
+          OrchestratorMcpCapabilitiesResult,
+          environmentId,
+          input,
+        ),
+      ),
+    ),
     readThread,
     interruptThread,
     waitForThread,
