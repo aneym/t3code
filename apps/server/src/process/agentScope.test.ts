@@ -55,7 +55,12 @@ const withFakeSystemd = <A, E>(
   {
     oomPolicy = true,
     stopFails = false,
-  }: { readonly oomPolicy?: boolean; readonly stopFails?: boolean } = {},
+    selfCgroup = "0::/user.slice/user@1.service/app.slice/t3code.service\n",
+  }: {
+    readonly oomPolicy?: boolean;
+    readonly stopFails?: boolean;
+    readonly selfCgroup?: string;
+  } = {},
 ) =>
   Effect.gen(function* () {
     const bin = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-agent-scope-"));
@@ -109,7 +114,9 @@ const withFakeSystemd = <A, E>(
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
         readFileString: (path, encoding) =>
-          fileSystem.readFileString(path.replace("/sys/fs/cgroup", cgroupRoot), encoding),
+          path === "/proc/self/cgroup"
+            ? Effect.succeed(selfCgroup)
+            : fileSystem.readFileString(path.replace("/sys/fs/cgroup", cgroupRoot), encoding),
       }),
     );
     const { stateDir } = yield* ServerConfig.ServerConfig;
@@ -242,6 +249,21 @@ describe("AgentScope service", () => {
           expect(launch.args).toContain("--property=Delegate=yes");
         }
       }),
+    ),
+  );
+
+  it.effect("leaves nested servers and their children in the inherited agent scope", () =>
+    withFakeSystemd(
+      ({ scope, calls }) =>
+        Effect.gen(function* () {
+          const launch = yield* scope.wrap({ command: "agent", args: ["run"], name: "t" });
+          expect(calls).toEqual([]);
+          expect(launch).toEqual({ command: "agent", args: ["run"] });
+        }),
+      {
+        selfCgroup:
+          "0::/app.slice/app-t3code.slice/app-t3code-agents.slice/app-t3code-agents-abc.slice/t3code-codex-123.scope\n",
+      },
     ),
   );
 

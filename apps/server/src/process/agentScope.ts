@@ -101,8 +101,15 @@ export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   if (platform !== "linux") return AgentScope.defaultValue();
 
-  const runner = yield* ProcessRunner.ProcessRunner;
   const fileSystem = yield* FileSystem.FileSystem;
+  const cgroups = yield* fileSystem
+    .readFileString("/proc/self/cgroup")
+    .pipe(Effect.orElseSucceed(() => ""));
+  if (!cgroups.trim() || cgroups.split(/[\n/]/).includes(AGENT_SLICE)) {
+    return AgentScope.defaultValue();
+  }
+
+  const runner = yield* ProcessRunner.ProcessRunner;
   const path = yield* Path.Path;
   const hostEnvironment = yield* HostProcess.Environment;
   const { stateDir } = yield* ServerConfig.ServerConfig;
