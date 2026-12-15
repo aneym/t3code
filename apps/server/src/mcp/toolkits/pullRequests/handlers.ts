@@ -2,7 +2,6 @@ import {
   CommandId,
   type OrchestrationProjectShell,
   type OrchestrationV2ThreadShell,
-  type SourceControlProviderKind,
   type ThreadId,
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
@@ -32,7 +31,6 @@ import {
   PullRequestLinkFailedError,
   PullRequestUrlInvalidError,
   PullRequestTargetIncompleteError,
-  PullRequestHostRequiredError,
   PullRequestUrlUnavailableError,
   PullRequestUnlinkFailedError,
   PullRequestListFailedError,
@@ -56,22 +54,39 @@ interface ResolvedTarget {
   readonly url: string;
 }
 
-function projectHostAndProvider(project: OrchestrationProjectShell | undefined): {
-  readonly host: string | null;
-  readonly kind: SourceControlProviderKind | null;
-} {
+function projectHost(project: OrchestrationProjectShell | undefined) {
   const identity = project?.repositoryIdentity;
-  const kind = identity?.provider ?? null;
-  if (!identity || kind === null) return { host: null, kind: null };
+  return identity?.provider
+    ? sourceControlDefinitions.changeRequestHost(identity, identity.provider)
+    : undefined;
+}
+
+function repositoryTarget(value: string, defaultHost: string | undefined) {
+  const prefix = /^([\w.-]+(?::\d+)?)\/[^/]+\/[^/]+/u.exec(value)?.[1];
+  const qualified =
+    prefix !== undefined && (!defaultHost || prefix.includes(".") || prefix.includes(":"));
+  if (!qualified && !value.includes("://")) {
+    return { repository: value.toLowerCase(), host: undefined, remoteUrl: undefined };
+  }
+  const url = URL.parse(qualified ? `https://${value}` : value);
+  if (!url || !["http:", "https:", "ssh:", "git:"].includes(url.protocol)) return null;
+  const repository = url.pathname
+    .slice(1)
+    .replace(/\/+$/u, "")
+    .replace(/\.git$/iu, "")
+    .toLowerCase();
+  if (!url.hostname || !repository.includes("/")) return null;
   return {
-    host: sourceControlDefinitions.changeRequestHost(identity, kind),
-    kind,
+    repository,
+    host: url.protocol === "ssh:" || url.protocol === "git:" ? url.hostname : url.host,
+    remoteUrl: qualified || url.origin === "null" ? undefined : url.origin,
   };
 }
 
 const resolveTarget = Effect.fn("PullRequestsToolkit.resolveTarget")(function* (
   input: PullRequestTargetInput,
-  project: OrchestrationProjectShell | undefined,
+  caller: OrchestrationProjectShell | undefined,
+  projects?: ReadonlyArray<OrchestrationProjectShell>,
 ) {
   if (input.url !== undefined) {
     const parsed = sourceControlDefinitions.parseChangeRequestUrl(input.url)?.link;
@@ -86,27 +101,27 @@ const resolveTarget = Effect.fn("PullRequestsToolkit.resolveTarget")(function* (
   if (input.repository === undefined || input.number === undefined) {
     return yield* new PullRequestTargetIncompleteError({});
   }
-  const projectHost = projectHostAndProvider(project);
-  const host = (input.host ?? projectHost.host)?.toLowerCase();
-  if (host === undefined) {
-    return yield* new PullRequestHostRequiredError({});
+  const explicitHost = input.host?.toLowerCase();
+  const defaultHost = explicitHost ?? projectHost(caller);
+  const target = repositoryTarget(input.repository, defaultHost);
+  if (!target || (target.host && explicitHost && target.host !== explicitHost)) {
+    return yield* new PullRequestUrlUnavailableError({});
   }
-  const repository = input.repository.toLowerCase();
-  // Without a URL, a public forge host says what shape its change request URLs take;
-  // any other host is taken to run the project's own forge.
-  const recognizedKind = sourceControlDefinitions.recognizeRemote(`https://${host}`)?.kind;
+  const { repository } = target;
+  const host = target.host ?? defaultHost ?? "github.com";
+  const project = projects
+    ? (projectForPullRequest(projects, { host, repository }, caller) ?? caller)
+    : caller;
+  const recognized = sourceControlDefinitions.recognizeRemote(`https://${host}`)?.kind;
   const kind =
     sourceControlDefinitions.findByPublicHost(host)?.kind ??
-    (recognizedKind === "gitcafe" ? recognizedKind : projectHost.kind);
-  const url =
-    kind === null
-      ? null
-      : sourceControlDefinitions.get(kind).changeRequestUrl({
-          host,
-          repository,
-          number: input.number,
-          remoteUrl: project?.repositoryIdentity?.locator.remoteUrl,
-        });
+    (recognized === "unknown" ? project?.repositoryIdentity?.provider : recognized);
+  const url = sourceControlDefinitions.get(kind).changeRequestUrl({
+    host,
+    repository,
+    number: input.number,
+    remoteUrl: target.remoteUrl ?? project?.repositoryIdentity?.locator.remoteUrl,
+  });
   if (url === null) {
     return yield* new PullRequestUrlUnavailableError({});
   }
@@ -316,18 +331,8 @@ const make = Effect.gen(function* () {
       .listShells()
       .pipe(Effect.mapError((cause) => new PullRequestListFailedError({ cause })));
     const callerProject = known.find((project) => project.id === callerThread?.projectId);
-    // A pull request named by host and repository builds its URL through the project that holds
-    // it, which need not be the caller's.
-    const urlProject = (input: PullRequestTargetInput) =>
-      input.url === undefined && input.host !== undefined && input.repository !== undefined
-        ? (projectForPullRequest(
-            known,
-            { host: input.host, repository: input.repository },
-            callerProject,
-          ) ?? callerProject)
-        : callerProject;
     return yield* Effect.forEach(targets, (input) =>
-      resolveTarget(input, urlProject(input)).pipe(
+      resolveTarget(input, callerProject, known).pipe(
         Effect.map((target) => ({
           input,
           target,

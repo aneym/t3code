@@ -372,6 +372,33 @@ describe("pull request toolkit handlers", () => {
     }),
   );
 
+  it.effect("resolves explicit repositories without a project remote", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ project: makeProject(null) });
+      for (const repository of [
+        "Acme/Web",
+        "github.com/Acme/Web",
+        "https://github.com/Acme/Web.git",
+      ]) {
+        expect(yield* harness.call("link_pull_request", { repository, number: 7 })).toMatchObject({
+          host: "github.com",
+          repository: "acme/web",
+          url: "https://github.com/acme/web/pull/7",
+        });
+      }
+      const enterprise = yield* harness.call("link_pull_request", {
+        repository: "forge/acme/web",
+        number: 7,
+      });
+      expect(enterprise.url).toBe("https://forge/acme/web/pull/7");
+      const gitlab = yield* harness.call("link_pull_request", {
+        repository: "gitlab.com/group/sub/project",
+        number: 42,
+      });
+      expect(gitlab.url).toBe("https://gitlab.com/group/sub/project/-/merge_requests/42");
+    }),
+  );
+
   it.effect("canonicalizes GitCafe links independently of the thread's project host", () =>
     Effect.gen(function* () {
       for (const host of ["git.cafe", "staging.git.cafe"]) {
@@ -431,6 +458,11 @@ describe("pull request toolkit handlers", () => {
         number: 7,
       });
       expect(other.url).toBe("https://gitlab.example.test/team/repo/-/merge_requests/7");
+      const qualified = yield* harness.call("link_pull_request", {
+        repository: "https://github.com/acme/web",
+        number: 9,
+      });
+      expect(qualified.url).toBe("https://github.com/acme/web/pull/9");
       const onGitHub = yield* harness.call("link_pull_request", {
         host: "github.com",
         repository: "acme/web",
@@ -615,6 +647,19 @@ describe("listThreadPullRequests", () => {
 });
 
 describe("pull request guide tools", () => {
+  it.effect("reads a guide from another checkout in a non-git home", () =>
+    Effect.gen(function* () {
+      const home = makeProject(null);
+      const checkout = { ...makeProject(), id: ProjectId.make("checkout") };
+      const harness = yield* makeHarness({ project: home, projects: [home, checkout] });
+      const result = yield* harness.call("read_pull_request_guide", {
+        repository: "T3Tools/T3Code",
+        number: 12,
+      });
+      expect(result.url).toBe("https://github.com/t3tools/t3code/pull/12");
+    }),
+  );
+
   it.effect(
     "writes guides through the project whose checkout is each pull request's repository",
     () =>

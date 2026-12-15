@@ -41,21 +41,11 @@ export const PullRequestTargetInput = Schema.Struct({
     }),
   ),
   url: Schema.optional(TrimmedNonEmptyString),
-  repository: Schema.optional(
-    TrimmedNonEmptyString.annotate({
-      description: "With `number`, when no `url`.",
-    }),
-  ),
-  number: Schema.optional(
-    PositiveInt.annotate({
-      description: "With `repository`, when no `url`.",
-    }),
-  ),
-  host: Schema.optional(
-    TrimmedNonEmptyString.annotate({
-      description: "Default: this project's host.",
-    }),
-  ),
+  repository: Schema.optional(TrimmedNonEmptyString).annotate({
+    description: "[host/]owner/repo | URL",
+  }),
+  number: Schema.optional(PositiveInt),
+  host: Schema.optional(TrimmedNonEmptyString),
 });
 export type PullRequestTargetInput = typeof PullRequestTargetInput.Type;
 
@@ -77,21 +67,12 @@ export class PullRequestTargetIncompleteError extends Schema.TaggedError<PullReq
   }
 }
 
-export class PullRequestHostRequiredError extends Schema.TaggedError<PullRequestHostRequiredError>()(
-  "PullRequestHostRequiredError",
-  {},
-) {
-  override get message(): string {
-    return "This thread's project has no recognised remote. Pass host or url.";
-  }
-}
-
 export class PullRequestUrlUnavailableError extends Schema.TaggedError<PullRequestUrlUnavailableError>()(
   "PullRequestUrlUnavailableError",
   {},
 ) {
   override get message(): string {
-    return "This thread's project is on a host with no known pull request URL shape. Pass url.";
+    return "Cannot build a pull request link. Check repository (owner/repo, host/owner/repo, or a repository URL) and number.";
   }
 }
 
@@ -190,7 +171,6 @@ export const PullRequestToolError = Schema.Union([
   McpCapabilityUnavailableError,
   PullRequestUrlInvalidError,
   PullRequestTargetIncompleteError,
-  PullRequestHostRequiredError,
   PullRequestUrlUnavailableError,
   PullRequestThreadRequiredError,
   PullRequestThreadNotFoundError,
