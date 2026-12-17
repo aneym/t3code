@@ -100,6 +100,7 @@ import {
   type ProviderSessionId,
   RunId,
   RuntimeMode,
+  type ServerSettings as ServerSettingsShape,
   THREAD_SESSION_RESTART_REASON,
   ThreadLinkedPullRequest,
   ThreadId,
@@ -112,6 +113,7 @@ import {
   derivePendingBackgroundWork,
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -671,15 +673,52 @@ function followsCurrentConversation(
   );
 }
 
+function sameProviderModel(left: ModelSelection, right: ModelSelection): boolean {
+  return left.instanceId === right.instanceId && left.model === right.model;
+}
+
+/** Follow-ups queued on the pinned model while it was out of quota take the active fallback. */
 function queuedRunModelSelection(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages" | "runs">,
   run: OrchestrationV2Run,
 ): ModelSelection {
   const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
-  return followsCurrentConversation(message, projection)
-    ? (activeQuotaFallbackModelSelection(projection.runs, projection.thread.modelSelection) ??
-        projection.thread.modelSelection)
+  const activeFallback = activeQuotaFallbackModelSelection(
+    projection.runs,
+    projection.thread.modelSelection,
+  );
+  if (followsCurrentConversation(message, projection)) {
+    return activeFallback ?? projection.thread.modelSelection;
+  }
+  return activeFallback !== null &&
+    sameProviderModel(run.modelSelection, projection.thread.modelSelection)
+    ? activeFallback
     : run.modelSelection;
+}
+
+/** The queued run's model last ran out of quota and has not completed a run since. */
+function queuedRunQuotaExhausted(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs">,
+  selection: ModelSelection,
+): boolean {
+  const latestOnModel = latestExecutedRun(
+    projection.runs.filter((run) => sameProviderModel(run.modelSelection, selection)),
+  );
+  return latestOnModel?.status === "failed" && latestOnModel.stopReason === "quota_exceeded";
+}
+
+function quotaFallbackLaneThread(
+  thread: Pick<
+    OrchestrationV2ThreadProjection["thread"],
+    "lineage" | "createdBy" | "automationTaskId" | "automationPlacementAt"
+  >,
+): boolean {
+  return (
+    thread.lineage.relationshipToParent === "subagent" ||
+    thread.createdBy === "agent" ||
+    thread.automationTaskId != null ||
+    thread.automationPlacementAt != null
+  );
 }
 
 function latestStableRun(
@@ -1253,6 +1292,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : cause;
     const failure = makeProviderFailure({
       cause: failureCause,
+      ...(typeof failureCause === "string" ? { message: failureCause } : {}),
       code: handoffUnsupported ? "context_handoff_unsupported" : "queued_start_failed",
       class: handoffUnsupported ? "validation_error" : "unknown",
     });
@@ -1327,6 +1367,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     ]);
   });
+
+  /** Skips fallbacks that are themselves out of quota on this thread. */
+  const queuedRunQuotaFallbackSelection = Effect.fn("Orchestrator.queuedRunQuotaFallbackSelection")(
+    function* (
+      settings: ServerSettingsShape,
+      projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+      run: OrchestrationV2Run,
+      exhausted: ModelSelection,
+    ) {
+      const fallbackContext = yield* loadQuotaFallbackContext(
+        Option.isSome(serverConfig) ? { stateDir: serverConfig.value.stateDir } : undefined,
+      ).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+      let failed = exhausted;
+      for (let step = 0; step < 3; step += 1) {
+        const candidate = resolveQuotaFallbackModelSelection(
+          settings,
+          projection.thread.projectId,
+          failed,
+          {
+            isLaneThread: true,
+            ...(run.taskClass === undefined ? {} : { taskClass: run.taskClass }),
+            ...fallbackContext,
+          },
+        );
+        if (candidate === null) return null;
+        if (!queuedRunQuotaExhausted(projection, candidate)) return candidate;
+        failed = candidate;
+      }
+      return null;
+    },
+  );
 
   const startNextQueuedRun = Effect.fn("Orchestrator.startNextQueuedRun")(
     function* (
@@ -1411,13 +1485,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queuedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
-      const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const commandId = CommandId.make(`command:system:start-queued:${storedQueuedRun.id}`);
+      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const inheritedSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const quotaFallbackSelection =
+        quotaFallbackLaneThread(projection.thread) &&
+        (queuedRunQuotaExhausted(projection, inheritedSelection) ||
+          usageLimitHoldsQueue(projection, inheritedSelection.instanceId))
+          ? yield* queuedRunQuotaFallbackSelection(
+              settings,
+              projection,
+              storedQueuedRun,
+              inheritedSelection,
+            )
+          : null;
+      if (quotaFallbackSelection !== null) {
+        yield* Effect.logWarning("orchestration-v2.quota-fallback.rerouting-queued-run", {
+          threadId,
+          runId: storedQueuedRun.id,
+          fromInstanceId: inheritedSelection.instanceId,
+          fromModel: inheritedSelection.model,
+          toInstanceId: quotaFallbackSelection.instanceId,
+          toModel: quotaFallbackSelection.model,
+        });
+      }
+      const modelSelection = quotaFallbackSelection ?? inheritedSelection;
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
         providerInstanceId: modelSelection.instanceId,
       };
-      if (usageLimitHoldsQueue(projection, queuedRun.providerInstanceId)) {
+      const usageLimited =
+        quotaFallbackSelection === null &&
+        usageLimitHoldsQueue(projection, queuedRun.providerInstanceId);
+      // An unheld queued run counts as live work, so a subagent's parent would wait on it forever.
+      // Subagents hold it as blocked instead, which settles the task and wakes the parent.
+      if (usageLimited && projection.thread.lineage.relationshipToParent !== "subagent") {
         return;
       }
       const failedRun = latestExecutedRun(projection.runs);
@@ -1429,19 +1532,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failedRun?.workspacePreparation?.type === "worktree" &&
         failedRun.status !== "completed" &&
         projection.thread.worktreePath === null;
-      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       const instanceDisabledForProject = providerInstanceDisabledForProject(
         settings,
         projection.thread.projectId,
         queuedRun.providerInstanceId,
       );
-      if (
-        worktreeMissing ||
-        instanceDisabledForProject ||
-        (failureClass !== undefined &&
-          failureClass !== "validation_error" &&
-          failedRun?.providerInstanceId === queuedRun.providerInstanceId)
-      ) {
+      const providerFailureHolds =
+        quotaFallbackSelection === null &&
+        failureClass !== undefined &&
+        failureClass !== "validation_error" &&
+        failedRun?.providerInstanceId === queuedRun.providerInstanceId;
+      if (usageLimited || worktreeMissing || instanceDisabledForProject || providerFailureHolds) {
         const now = yield* DateTime.now;
         yield* writeSystemEvents(
           projection.runs
@@ -1472,7 +1573,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : [];
       const ordinal =
         startedAhead || batchMembers.length > 0 ? nextRunOrdinal(projection) : queuedRun.ordinal;
-      const commandId = CommandId.make(`command:system:start-queued:${queuedRun.id}`);
       const rootNodeId = queuedRun.rootNodeId;
       const attemptId = queuedRun.activeAttemptId;
       const providerThreadId = queuedRun.providerThreadId;
@@ -1528,7 +1628,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const activeProviderThread = projection.providerThreads.find(
         (candidate) => candidate.id === projection.thread.activeProviderThreadId,
       );
-      const followsCurrent = followsCurrentConversation(queuedMessage, projection);
+      // A run moved onto a quota fallback continues the conversation on that provider.
+      const followsCurrent =
+        followsCurrentConversation(queuedMessage, projection) ||
+        queuedRun.providerInstanceId !== storedQueuedRun.providerInstanceId;
       const targetProviderThread = followsCurrent
         ? activeProviderThread?.providerInstanceId === queuedRun.providerInstanceId
           ? activeProviderThread
@@ -13316,6 +13419,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
   const dispatchWithReceipt = admittedCommands.dispatch;
 
+  /** A subagent's queued run nobody can restart would leave its parent waiting forever. */
+  const failStrandedSubagentQueuedRun = Effect.fn("Orchestrator.failStrandedSubagentQueuedRun")(
+    function* (threadId: ThreadId, cause: Cause.Cause<unknown>) {
+      if (Cause.hasInterruptsOnly(cause)) return;
+      const { thread } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+      if (thread.lineage.relationshipToParent !== "subagent") return;
+      yield* threadDispatch.withLock(threadId, failQueuedRunStart(threadId, Cause.squash(cause)));
+    },
+    (effect, threadId) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to fail a stranded subagent queued run", { threadId, cause }),
+        ),
+      ),
+  );
+
   const triggerQuotaFallback = Effect.fn("Orchestrator.triggerQuotaFallback")(function* (
     threadId: ThreadId,
     failedRun: OrchestrationV2Run,
@@ -13336,6 +13455,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.thread.deletedAt !== null ||
       projection.thread.settledOverride === "settled" ||
       latestExecutedRun(projection.runs)?.id !== failedRun.id ||
+      // A queued follow-up takes the fallback itself when the queue starts it.
       projection.runs.some(
         (candidate) =>
           candidate.status === "queued" ||
@@ -13351,11 +13471,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const fallbackContext = yield* loadQuotaFallbackContext(
       Option.isSome(serverConfig) ? { stateDir: serverConfig.value.stateDir } : undefined,
     );
-    const isLaneThread =
-      projection.thread.lineage.relationshipToParent === "subagent" ||
-      projection.thread.createdBy === "agent" ||
-      projection.thread.automationTaskId != null ||
-      projection.thread.automationPlacementAt != null;
+    const isLaneThread = quotaFallbackLaneThread(projection.thread);
     const fallbackSelection = resolveQuotaFallbackModelSelection(
       settings,
       projection.thread.projectId,
@@ -13453,7 +13569,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           )
           .pipe(
             Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to start the next queued V2 run", { threadId, cause }),
+              Effect.logWarning("Failed to start the next queued V2 run", { threadId, cause }).pipe(
+                Effect.andThen(failStrandedSubagentQueuedRun(threadId, cause)),
+              ),
             ),
           );
       }

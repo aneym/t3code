@@ -8,6 +8,7 @@ import {
   EventId,
   MessageId,
   type ModelSelection,
+  NodeId,
   type OrchestrationV2Command,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderSession,
@@ -19,6 +20,7 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  RunId,
   ThreadId,
   TurnItemId,
   ProviderDriverKind,
@@ -3335,4 +3337,392 @@ describe("orchestration v2 provider switching", () => {
     "reissues imported v1 context when a queued provider starts after the first provider fails",
     () => importedFailureScenario(true),
   );
+  describe("quota fallback for queued follow-ups", () => {
+    const usageLimit = makeProviderFailure({
+      message: "Usage limit reached",
+      class: "usage_limit",
+      code: "usage_limit",
+    });
+    const awaitRunEnd = (orchestrator: Orchestrator.OrchestratorV2["Service"], runId: RunId) =>
+      orchestrator.streamStoredEvents.pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.runId === runId &&
+            (event.payload.status === "completed" || event.payload.status === "failed"),
+        ),
+        Stream.runHead,
+        Effect.timeout("20 seconds"),
+      );
+    const agentMessage = (
+      id: string,
+      text: string,
+      options: {
+        readonly thread?: ThreadId;
+        readonly modelSelection?: ModelSelection;
+        readonly queue?: boolean;
+      } = {},
+    ): OrchestrationV2Command => ({
+      type: "message.dispatch",
+      commandId: CommandId.make(id),
+      messageId: MessageId.make(id),
+      threadId: options.thread ?? threadId,
+      text,
+      attachments: [],
+      ...(options.modelSelection === undefined ? {} : { modelSelection: options.modelSelection }),
+      createdBy: "agent",
+      creationSource: "server",
+      dispatchMode: options.queue ? { type: "queue_after_active" } : { type: "start_immediately" },
+    });
+    const createThread = (cwd: string, createdBy: "agent" | "user") =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        return yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create"),
+          threadId,
+          projectId,
+          createdBy,
+          creationSource: createdBy === "agent" ? "server" : "web",
+          title: "Quota queue",
+          modelSelection: CODEX_MODEL_SELECTION,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+        });
+      });
+
+    // regression: ordinal 3 stayed queued on the exhausted model and stranded its parent lane
+    it.live("starts a follow-up queued behind a quota fallback on the fallback model", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* checkpointWorkspace("quota-queued-behind-fallback");
+          const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const fallbackStarted = yield* Deferred.make<void>();
+          const releaseFallback = yield* Deferred.make<void>();
+          const adapters = [
+            makeTestAdapter({
+              instanceId: CODEX_MODEL_SELECTION.instanceId,
+              driver: CODEX_DRIVER,
+              capabilities: CodexProviderCapabilitiesV2,
+              modelSelection: CODEX_MODEL_SELECTION,
+              responseByRunOrdinal: {},
+              capturedTurns,
+              failedRunOrdinals: new Set([1, 3]),
+              failure: usageLimit,
+            }),
+            makeTestAdapter({
+              instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+              driver: CLAUDE_DRIVER,
+              capabilities: ClaudeProviderCapabilitiesV2,
+              modelSelection: CLAUDE_MODEL_SELECTION,
+              responseByRunOrdinal: {},
+              capturedTurns,
+              holdRunOrdinal: 2,
+              holdFirstTurn: fallbackStarted,
+              releaseFirstTurn: releaseFallback,
+            }),
+          ];
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            yield* createThread(cwd, "agent");
+            yield* orchestrator.dispatch(agentMessage("original", "Check the editing packet"));
+            yield* Deferred.await(fallbackStarted);
+            yield* orchestrator.dispatch(
+              agentMessage("follow-up", "With the v3 improvements", {
+                modelSelection: CODEX_MODEL_SELECTION,
+                queue: true,
+              }),
+            );
+            const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.userMessageId === MessageId.make("follow-up"),
+            );
+            assert.equal(queued?.status, "queued");
+            assert.equal(queued?.ordinal, 3);
+            assert.equal(queued?.providerInstanceId, CODEX_MODEL_SELECTION.instanceId);
+
+            yield* Deferred.succeed(releaseFallback, undefined);
+            yield* awaitRunEnd(orchestrator, queued!.id);
+            yield* worker.drain();
+
+            const after = yield* orchestrator.getThreadProjection(threadId);
+            const followUp = after.runs.find((run) => run.id === queued!.id);
+            assert.equal(followUp?.status, "completed");
+            assert.equal(followUp?.providerInstanceId, CLAUDE_MODEL_SELECTION.instanceId);
+            assert.lengthOf(after.runs, 3);
+            const turns = yield* Ref.get(capturedTurns);
+            assert.deepEqual(
+              turns.map((turn) => turn.driver),
+              [CODEX_DRIVER, CLAUDE_DRIVER, CLAUDE_DRIVER],
+            );
+            assert.include(turns[2]?.text ?? "", "With the v3 improvements");
+            assert.equal(turns[2]?.providerThreadId, turns[1]?.providerThreadId);
+          }).pipe(
+            Effect.provide(
+              ProviderReplayHarness.layerWithRegistry(
+                { name: "quota-queued-behind-fallback", runtimePolicyOverride: { cwd } },
+                ProviderAdapterRegistry.layerFromAdapters(adapters),
+                { settings: { fallbackModelSelection: CLAUDE_MODEL_SELECTION } },
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+
+    it.live("starts a follow-up queued before the quota failure on the fallback model", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* checkpointWorkspace("quota-queued-before-failure");
+          const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const started = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const adapters = [
+            makeTestAdapter({
+              instanceId: CODEX_MODEL_SELECTION.instanceId,
+              driver: CODEX_DRIVER,
+              capabilities: CodexProviderCapabilitiesV2,
+              modelSelection: CODEX_MODEL_SELECTION,
+              responseByRunOrdinal: {},
+              capturedTurns,
+              holdFirstTurn: started,
+              releaseFirstTurn: release,
+              failedRunOrdinals: new Set([1, 2]),
+              failure: usageLimit,
+            }),
+            makeTestAdapter({
+              instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+              driver: CLAUDE_DRIVER,
+              capabilities: ClaudeProviderCapabilitiesV2,
+              modelSelection: CLAUDE_MODEL_SELECTION,
+              responseByRunOrdinal: {},
+              capturedTurns,
+            }),
+          ];
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            yield* createThread(cwd, "agent");
+            yield* orchestrator.dispatch(agentMessage("original", "Check the editing packet"));
+            yield* Deferred.await(started);
+            yield* orchestrator.dispatch(
+              agentMessage("follow-up", "With the v3 improvements", { queue: true }),
+            );
+            const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.userMessageId === MessageId.make("follow-up"),
+            );
+            assert.equal(queued?.status, "queued");
+
+            yield* Deferred.succeed(release, undefined);
+            yield* awaitRunEnd(orchestrator, queued!.id);
+            yield* worker.drain();
+
+            const after = yield* orchestrator.getThreadProjection(threadId);
+            const followUp = after.runs.find((run) => run.id === queued!.id);
+            assert.equal(followUp?.status, "completed");
+            assert.equal(followUp?.providerInstanceId, CLAUDE_MODEL_SELECTION.instanceId);
+            const turns = yield* Ref.get(capturedTurns);
+            assert.deepEqual(
+              turns.map((turn) => turn.driver),
+              [CODEX_DRIVER, CLAUDE_DRIVER],
+            );
+            assert.include(turns[1]?.text ?? "", "With the v3 improvements");
+          }).pipe(
+            Effect.provide(
+              ProviderReplayHarness.layerWithRegistry(
+                { name: "quota-queued-before-failure", runtimePolicyOverride: { cwd } },
+                ProviderAdapterRegistry.layerFromAdapters(adapters),
+                { settings: { fallbackModelSelection: CLAUDE_MODEL_SELECTION } },
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+
+    // regression: a held subagent follow-up kept its parent waiting on pendingBackgroundTasks forever
+    it.live("holds a subagent follow-up with no quota fallback and settles the parent task", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* checkpointWorkspace("quota-subagent-no-fallback");
+          const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+          const started = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const childThreadId = ThreadId.make("thread:quota-child");
+          const taskId = NodeId.make("node:quota-child-task");
+          const parentRunId = RunId.make("run:quota-parent-1");
+          const adapters = [
+            makeTestAdapter({
+              instanceId: CODEX_MODEL_SELECTION.instanceId,
+              driver: CODEX_DRIVER,
+              capabilities: CodexProviderCapabilitiesV2,
+              modelSelection: CODEX_MODEL_SELECTION,
+              responseByRunOrdinal: {},
+              capturedTurns,
+              holdFirstTurn: started,
+              releaseFirstTurn: release,
+              failedRunOrdinals: new Set([1]),
+              failure: usageLimit,
+            }),
+          ];
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            const eventSink = yield* EventSink.EventSinkV2;
+            yield* createThread(cwd, "user");
+            const now = yield* DateTime.now;
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make("ev:quota-child-thread"),
+                  type: "thread.created",
+                  threadId: childThreadId,
+                  occurredAt: now,
+                  payload: {
+                    createdBy: "agent",
+                    creationSource: "server",
+                    id: childThreadId,
+                    projectId,
+                    title: "Child",
+                    providerInstanceId: CODEX_MODEL_SELECTION.instanceId,
+                    modelSelection: CODEX_MODEL_SELECTION,
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    branch: null,
+                    worktreePath: cwd,
+                    activeProviderThreadId: null,
+                    lineage: {
+                      parentThreadId: threadId,
+                      relationshipToParent: "subagent",
+                      rootThreadId: threadId,
+                    },
+                    forkedFrom: { type: "node", nodeId: taskId },
+                    createdAt: now,
+                    updatedAt: now,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    lastVisitedAt: null,
+                    deletedAt: null,
+                  },
+                },
+                {
+                  id: EventId.make("ev:quota-parent-run"),
+                  type: "run.updated",
+                  threadId,
+                  runId: parentRunId,
+                  providerInstanceId: CODEX_MODEL_SELECTION.instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: parentRunId,
+                    threadId,
+                    ordinal: 1,
+                    providerInstanceId: CODEX_MODEL_SELECTION.instanceId,
+                    modelSelection: CODEX_MODEL_SELECTION,
+                    userMessageId: MessageId.make("msg:quota-parent-1"),
+                    rootNodeId: null,
+                    providerThreadId: null,
+                    activeAttemptId: null,
+                    status: "completed",
+                    requestedAt: now,
+                    startedAt: now,
+                    completedAt: now,
+                    checkpointId: null,
+                    contextHandoffId: null,
+                  },
+                },
+                {
+                  id: EventId.make("ev:quota-parent-subagent"),
+                  type: "subagent.updated",
+                  threadId,
+                  runId: parentRunId,
+                  nodeId: taskId,
+                  driver: CODEX_DRIVER,
+                  providerInstanceId: CODEX_MODEL_SELECTION.instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: taskId,
+                    threadId,
+                    runId: parentRunId,
+                    parentNodeId: NodeId.make("node:quota-parent-root"),
+                    origin: "app_owned",
+                    createdBy: "agent",
+                    driver: CODEX_DRIVER,
+                    providerInstanceId: CODEX_MODEL_SELECTION.instanceId,
+                    providerThreadId: null,
+                    childThreadId,
+                    nativeTaskRef: null,
+                    title: "Check Editing VM packet",
+                    model: null,
+                    prompt: "Check the editing packet",
+                    status: "running",
+                    completionWake: "always",
+                    completionDelivery: { state: "pending", observedByRunId: null },
+                    result: null,
+                    startedAt: now,
+                    completedAt: null,
+                    updatedAt: now,
+                  },
+                },
+              ],
+            });
+            yield* orchestrator.dispatch(
+              agentMessage("child-original", "Check the editing packet", { thread: childThreadId }),
+            );
+            yield* Deferred.await(started);
+            yield* orchestrator.dispatch(
+              agentMessage("child-follow-up", "With the v3 improvements", {
+                thread: childThreadId,
+                queue: true,
+              }),
+            );
+            const queued = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
+              (run) => run.userMessageId === MessageId.make("child-follow-up"),
+            );
+            assert.equal(queued?.status, "queued");
+
+            yield* Deferred.succeed(release, undefined);
+            yield* orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "subagent.updated" &&
+                  event.threadId === threadId &&
+                  event.payload.id === taskId &&
+                  event.payload.status === "failed",
+              ),
+              Stream.runHead,
+              Effect.timeout("20 seconds"),
+            );
+            yield* worker.drain();
+
+            const child = yield* orchestrator.getThreadProjection(childThreadId);
+            assert.deepEqual(
+              child.runs.map((run) => [run.status, run.queueHeld ?? false]),
+              [
+                ["failed", false],
+                ["queued", true],
+              ],
+            );
+            const parent = yield* orchestrator.getThreadProjection(threadId);
+            const task = parent.subagents.find((row) => row.id === taskId);
+            assert.equal(task?.status, "failed");
+            const turns = yield* Ref.get(capturedTurns);
+            assert.deepEqual(
+              turns.filter((turn) => turn.threadId === childThreadId).map((turn) => turn.text),
+              ["Check the editing packet"],
+            );
+          }).pipe(
+            Effect.provide(
+              ProviderReplayHarness.layerWithRegistry(
+                { name: "quota-subagent-no-fallback", runtimePolicyOverride: { cwd } },
+                ProviderAdapterRegistry.layerFromAdapters(adapters),
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+  });
 });
