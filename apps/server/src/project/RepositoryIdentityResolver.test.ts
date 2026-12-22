@@ -2,9 +2,14 @@
 import * as NodeFS from "node:fs";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProcessRunner from "../processRunner.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
@@ -287,3 +292,74 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
     }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
   );
 });
+
+it.effect("backs off a path whose git checks time out and never runs two at once", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const running = yield* Ref.make(0);
+    const maxRunning = yield* Ref.make(0);
+    const attempts = yield* Ref.make(0);
+    const layerHungGit = Layer.succeed(ProcessRunner.ProcessRunner, {
+      run: () =>
+        Effect.gen(function* () {
+          yield* Ref.update(attempts, (count) => count + 1);
+          const now = yield* Ref.updateAndGet(running, (count) => count + 1);
+          yield* Ref.update(maxRunning, (max) => Math.max(max, now));
+          yield* Deferred.succeed(started, undefined);
+          yield* Deferred.await(release);
+          yield* Ref.update(running, (count) => count - 1);
+          return {
+            stdout: "",
+            stderr: "",
+            code: null,
+            timedOut: true,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          };
+        }),
+    });
+
+    yield* Effect.gen(function* () {
+      const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
+      const first = yield* Effect.forkChild(resolver.resolve("/hung"));
+      yield* Deferred.await(started);
+      const refreshes = yield* Effect.forkChild(
+        Effect.forEach([1, 2, 3], () => resolver.resolve("/hung", { refresh: true }), {
+          concurrency: "unbounded",
+        }),
+        { startImmediately: true },
+      );
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(first)).toBeNull();
+      expect(yield* Fiber.join(refreshes)).toEqual([null, null, null]);
+      expect(yield* Ref.get(maxRunning)).toBe(1);
+      expect(yield* Ref.getAndSet(attempts, 0)).toBe(1);
+
+      const pollFor = (minutes: number) =>
+        Effect.forEach(
+          Array.from({ length: minutes }),
+          () =>
+            TestClock.adjust("1 minute").pipe(
+              Effect.andThen(resolver.resolve("/hung", { refresh: true })),
+            ),
+          { discard: true },
+        ).pipe(Effect.andThen(Ref.getAndSet(attempts, 0)));
+
+      // Retries 1, 3, 7, 15, 30, 45 and 60 minutes after the first failure.
+      expect(yield* pollFor(60)).toBe(7);
+      yield* resolver.retryFailed("/hung");
+      // Retries 1, 2 and 4 minutes in, as after a first failure.
+      expect(yield* pollFor(4)).toBe(3);
+    }).pipe(
+      Effect.provide(
+        Layer.effect(
+          RepositoryIdentityResolver.RepositoryIdentityResolver,
+          RepositoryIdentityResolver.make(),
+        ).pipe(Layer.provide(layerHungGit)),
+      ),
+    );
+  }),
+);

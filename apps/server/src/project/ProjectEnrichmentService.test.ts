@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProjectEnrichment from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
@@ -53,6 +54,7 @@ it.effect("publishes repository completion while favicon enrichment is still pen
     const releaseFavicon = yield* Deferred.make<void>();
     const layerMetadata = Layer.merge(
       Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        retryFailed: () => Effect.void,
         resolve: (workspaceRoot) => Effect.succeed(identity(workspaceRoot)),
       }),
       Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
@@ -82,6 +84,7 @@ it.effect("keeps repository workers available when every favicon worker is hung"
     const faviconStarts = yield* Ref.make(0);
     const layerMetadata = Layer.merge(
       Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        retryFailed: () => Effect.void,
         resolve: (workspaceRoot) => Effect.succeed(identity(workspaceRoot)),
       }),
       Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
@@ -132,6 +135,7 @@ it.effect(
       const releaseRepository = yield* Deferred.make<void>();
       const layerMetadata = Layer.merge(
         Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+          retryFailed: () => Effect.void,
           resolve: (workspaceRoot) => {
             if (workspaceRoot === "/no-remote") {
               return Effect.succeed(null);
@@ -195,6 +199,7 @@ it.effect("deduplicates requests, bounds pending work, and reloads invalidated r
     const version = yield* Ref.make(1);
     const layerMetadata = Layer.merge(
       Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        retryFailed: () => Effect.void,
         resolve: (workspaceRoot) =>
           Effect.gen(function* () {
             yield* Ref.update(repositoryCalls, (calls) => [...calls, workspaceRoot]);
@@ -255,5 +260,49 @@ it.effect("deduplicates requests, bounds pending work, and reloads invalidated r
         }),
       ),
     );
+  }),
+);
+
+it.effect("retries a failing root less and less often until it is invalidated", () =>
+  Effect.gen(function* () {
+    const attempts = yield* Ref.make(0);
+    const layerMetadata = Layer.merge(
+      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        retryFailed: () => Effect.void,
+        resolve: () => Effect.succeed(null),
+      }),
+      Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
+        invalidate: () => Effect.void,
+        resolvePath: (workspaceRoot) =>
+          Ref.update(attempts, (count) => count + 1).pipe(
+            Effect.andThen(
+              Effect.fail(
+                new ProjectFaviconResolver.ProjectFaviconResolutionError({
+                  operation: "stat-candidate",
+                  workspaceRoot,
+                  cause: "drive is not answering",
+                }),
+              ),
+            ),
+          ),
+      }),
+    );
+
+    yield* Effect.gen(function* () {
+      const service = yield* ProjectEnrichment.ProjectEnrichmentService;
+      const pollFor = (seconds: number) =>
+        Effect.forEach(
+          Array.from({ length: seconds }),
+          () => service.request("/hung").pipe(Effect.andThen(TestClock.adjust("1 second"))),
+          { discard: true },
+        ).pipe(Effect.andThen(Ref.getAndSet(attempts, 0)));
+
+      // Attempts at 0, 5, 15, 35, 75, 155, 315 and 635 seconds.
+      assert.equal(yield* pollFor(660), 8);
+      assert.equal(yield* pollFor(600), 0);
+      yield* service.invalidate(["/hung"]);
+      // Attempts at 0, 5 and 15 seconds again.
+      assert.equal(yield* pollFor(20), 3);
+    }).pipe(Effect.provide(layer(layerMetadata)));
   }),
 );

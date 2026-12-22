@@ -55,6 +55,7 @@ const layerServices = Layer.mergeAll(
       Layer.provide(
         Layer.merge(
           Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+            retryFailed: () => Effect.void,
             resolve: () => Effect.succeed(null),
           }),
           Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {

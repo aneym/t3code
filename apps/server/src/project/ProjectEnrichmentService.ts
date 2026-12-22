@@ -12,6 +12,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import type * as Scope from "effect/Scope";
 
+import * as ProjectCheckBackoff from "./ProjectCheckBackoff.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 
@@ -101,14 +102,22 @@ export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
       }),
     },
   );
+  const faviconBackoff = ProjectCheckBackoff.make(DEFAULT_FAILURE_TTL);
   const faviconCache = yield* Cache.makeWith(
-    (workspaceRoot: string) => Effect.exit(faviconResolver.resolvePath(workspaceRoot)),
+    (workspaceRoot: string) =>
+      Effect.exit(faviconResolver.resolvePath(workspaceRoot)).pipe(
+        Effect.tap((result) =>
+          Exit.isSuccess(result)
+            ? faviconBackoff.reset(workspaceRoot)
+            : faviconBackoff.recordFailure(workspaceRoot),
+        ),
+      ),
     {
       capacity: cacheCapacity,
-      timeToLive: Exit.match({
-        onFailure: () => DEFAULT_FAILURE_TTL,
-        onSuccess: (result) => (Exit.isSuccess(result) ? DEFAULT_FAVICON_TTL : DEFAULT_FAILURE_TTL),
-      }),
+      timeToLive: (exit, workspaceRoot) =>
+        Exit.isSuccess(exit) && Exit.isSuccess(exit.value)
+          ? DEFAULT_FAVICON_TTL
+          : faviconBackoff.currentDelay(workspaceRoot),
     },
   );
   const makeWorkLane = Effect.gen(function* () {
@@ -286,6 +295,8 @@ export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
             Cache.invalidate(faviconCache, workspaceRoot),
             // The resolver keeps its own misses, which would outlive a clone filling the folder.
             faviconResolver.invalidate(workspaceRoot),
+            faviconBackoff.reset(workspaceRoot),
+            repositoryIdentityResolver.retryFailed(workspaceRoot),
           ],
           { concurrency: "unbounded", discard: true },
         ),

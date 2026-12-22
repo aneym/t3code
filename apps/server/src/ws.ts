@@ -2702,7 +2702,10 @@ export const layerWsRpc = (
                   ),
                 ),
             onCloned: (project) =>
-              repositoryIdentityResolver.resolve(project.workspaceRoot, { refresh: true }).pipe(
+              repositoryIdentityResolver.retryFailed(project.workspaceRoot).pipe(
+                Effect.andThen(
+                  repositoryIdentityResolver.resolve(project.workspaceRoot, { refresh: true }),
+                ),
                 Effect.andThen(
                   projectService.update({
                     commandId: CommandId.make(`project-clone-done:${project.projectId}`),
@@ -2746,6 +2749,7 @@ export const layerWsRpc = (
         [WS_METHODS.subscribeProjectClones]: () => projectCloneTracker.stream,
         [WS_METHODS.sourceControlPublishRepository]: (input) =>
           sourceControlRepositories.publishRepository(input).pipe(
+            Effect.tap(() => repositoryIdentityResolver.retryFailed(input.cwd)),
             Effect.tap(() => repositoryIdentityResolver.resolve(input.cwd, { refresh: true })),
             Effect.tap(() => refreshGitStatus(input.cwd)),
           ),

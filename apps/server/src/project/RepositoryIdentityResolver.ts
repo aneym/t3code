@@ -12,6 +12,8 @@ import * as ProcessRunner from "../processRunner.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { explicitBareRepositoryEnv } from "../vcs/VcsProcess.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import * as ProjectCheckBackoff from "./ProjectCheckBackoff.ts";
 
 const DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY = 512;
 // Minute-by-minute sweeps need cached hits; clone, publish and PR discovery force refresh.
@@ -32,6 +34,8 @@ export class RepositoryIdentityResolver extends Context.Service<
       cwd: string,
       options?: { readonly refresh?: boolean },
     ) => Effect.Effect<RepositoryIdentity | null>;
+    /** Lets the next resolve check a path again even if its last checks failed or timed out. */
+    readonly retryFailed: (cwd: string) => Effect.Effect<void>;
   }
 >()("t3/project/RepositoryIdentityResolver") {}
 
@@ -130,13 +134,22 @@ function buildRepositoryIdentity(input: {
   };
 }
 
+/** Git never answered, which says nothing about whether the path is a repository. */
+class RepositoryCheckFailed extends Data.TaggedError("RepositoryCheckFailed") {}
+
 class RepositoryIdentityCacheKey extends Data.Class<{
   readonly rootPath: string;
   readonly isBare: boolean;
 }> {}
 
 const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.resolveCacheKey")(
-  function* (cwd: string) {
+  function* (
+    cwd: string,
+  ): Effect.fn.Return<
+    RepositoryIdentityCacheKey | null,
+    RepositoryCheckFailed,
+    ProcessRunner.ProcessRunner
+  > {
     const processRunner = yield* ProcessRunner.ProcessRunner;
     const env = explicitBareRepositoryEnv(process.env, yield* HostProcess.Platform);
 
@@ -150,7 +163,7 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
       })
       .pipe(Effect.option);
     if (topLevelResult._tag === "None" || topLevelResult.value.timedOut) {
-      return null;
+      return yield* new RepositoryCheckFailed();
     }
     if (topLevelResult.value.code === 0) {
       const rootPath = topLevelResult.value.stdout.trim();
@@ -176,7 +189,9 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
           timeoutBehavior: "timedOutResult",
         })
         .pipe(Effect.option);
-      if (bareResult._tag === "None" || bareResult.value.timedOut) return null;
+      if (bareResult._tag === "None" || bareResult.value.timedOut) {
+        return yield* new RepositoryCheckFailed();
+      }
       if (bareResult.value.code !== 0) continue;
 
       const [isBare, rootPath = ""] = bareResult.value.stdout
@@ -195,7 +210,7 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
   "RepositoryIdentityResolver.resolveFromCacheKey",
 )(function* (
   cacheKey: RepositoryIdentityCacheKey,
-): Effect.fn.Return<RepositoryIdentity | null, never, ProcessRunner.ProcessRunner> {
+): Effect.fn.Return<RepositoryIdentity | null, RepositoryCheckFailed, ProcessRunner.ProcessRunner> {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const remoteResult = yield* processRunner
     .run({
@@ -205,7 +220,10 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
       timeoutBehavior: "timedOutResult",
     })
     .pipe(Effect.option);
-  if (remoteResult._tag === "None" || remoteResult.value.code !== 0) {
+  if (remoteResult._tag === "None" || remoteResult.value.timedOut) {
+    return yield* new RepositoryCheckFailed();
+  }
+  if (remoteResult.value.code !== 0) {
     return null;
   }
 
@@ -226,14 +244,18 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const cacheCapacity = options.cacheCapacity ?? DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY;
   const refine = options.refine ?? Effect.succeed;
-  const timeToLive = (exit: Exit.Exit<unknown>) =>
+  const timeToLive = (exit: Exit.Exit<unknown, RepositoryCheckFailed>) =>
     Exit.match(exit, {
       onSuccess: (value) =>
         value === null ? DEFAULT_NEGATIVE_CACHE_TTL : DEFAULT_POSITIVE_CACHE_TTL,
       onFailure: () => Duration.zero,
     });
 
-  const repositoryRootCache = yield* Cache.makeWith<string, RepositoryIdentityCacheKey | null>(
+  const repositoryRootCache = yield* Cache.makeWith<
+    string,
+    RepositoryIdentityCacheKey | null,
+    RepositoryCheckFailed
+  >(
     (cwd) =>
       resolveRepositoryIdentityCacheKey(cwd).pipe(
         Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
@@ -243,7 +265,8 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
 
   const repositoryIdentityCache = yield* Cache.makeWith<
     RepositoryIdentityCacheKey,
-    RepositoryIdentity | null
+    RepositoryIdentity | null,
+    RepositoryCheckFailed
   >(
     (cacheKey) =>
       resolveRepositoryIdentityFromCacheKey(cacheKey).pipe(
@@ -256,17 +279,41 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
     { capacity: cacheCapacity, timeToLive },
   );
 
+  const backoff = ProjectCheckBackoff.make(DEFAULT_NEGATIVE_CACHE_TTL);
+  const checks = yield* KeyedLock.make<string>();
+
+  const check = Effect.fnUntraced(function* (cwd: string, refresh: boolean) {
+    if (refresh) yield* Cache.invalidate(repositoryRootCache, cwd);
+    const cacheKey = yield* Cache.get(repositoryRootCache, cwd);
+    if (cacheKey === null) return null;
+    if (refresh) yield* Cache.invalidate(repositoryIdentityCache, cacheKey);
+    return yield* Cache.get(repositoryIdentityCache, cacheKey);
+  });
+
   const resolve: RepositoryIdentityResolver["Service"]["resolve"] = Effect.fnUntraced(
     function* (cwd, options) {
-      if (options?.refresh) yield* Cache.invalidate(repositoryRootCache, cwd);
-      const cacheKey = yield* Cache.get(repositoryRootCache, cwd);
-      if (cacheKey === null) return null;
-      if (options?.refresh) yield* Cache.invalidate(repositoryIdentityCache, cacheKey);
-      return yield* Cache.get(repositoryIdentityCache, cacheKey);
+      if (yield* backoff.isWaiting(cwd)) return null;
+      return yield* check(cwd, options?.refresh ?? false).pipe(
+        Effect.tap(() => backoff.reset(cwd)),
+        Effect.catchTags({
+          RepositoryCheckFailed: () =>
+            backoff.recordFailure(cwd).pipe(
+              Effect.flatMap((delay) =>
+                Effect.logWarning("Repository check failed or timed out", {
+                  cwd,
+                  retryInMs: Duration.toMillis(delay),
+                }),
+              ),
+              Effect.as(null),
+            ),
+        }),
+      );
     },
+    // The lock covers a timed-out git's exit, so a refresh cannot start another beside it.
+    (effect, cwd) => checks.withLock(cwd, effect),
   );
 
-  return RepositoryIdentityResolver.of({ resolve });
+  return RepositoryIdentityResolver.of({ resolve, retryFailed: backoff.reset });
 });
 
 export const layer = Layer.effect(RepositoryIdentityResolver, make()).pipe(
