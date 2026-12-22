@@ -11,6 +11,7 @@ const QUOTA_ERROR_PATTERN =
 const TIMEOUT_ERROR_PATTERN = /timeout|timed?\s*out|deadline exceeded/i;
 const TASK_CANCEL_PATTERN =
   /task[\s_-]*cancel(?:led)?|cancel(?:led)?\s+delegated|delegated\s+task\s+cancel/i;
+const AGENT_STOP_PATTERN = /^stopped by an agent\b|^rails closed (?:lane|this lane)\b/i;
 const SERVER_RESTART_PATTERN = /server[\s_-]*restart|restarted|shut\s*down|shutdown/i;
 const STEER_REPLACE_PATTERN = /replacing unaccepted|replaced a run|apply \/goal|steer/i;
 const WORKSPACE_PREP_PATTERN = /workspace[\s_-]*prep/i;
@@ -57,6 +58,7 @@ export function classifyInterruptStopReason(
   if (ARCHIVE_PATTERN.test(reason)) return "thread_archived";
   if (DELETE_PATTERN.test(reason)) return "thread_deleted";
   if (PROVIDER_INTERRUPT_PATTERN.test(reason)) return "provider_interrupt";
+  if (AGENT_STOP_PATTERN.test(reason)) return "task_cancel";
   if (/user|stop/i.test(reason)) return "user_cancel";
   return fallback;
 }

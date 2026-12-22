@@ -607,6 +607,29 @@ describe("orchestrator MCP toolkit", () => {
               ?.completionDelivery?.state,
           ).toBe("acknowledged");
 
+          const childThreadId = localChild(delegated.childThreadId);
+          const childBeforeSettle = yield* orchestrator.getThreadProjection(childThreadId);
+          yield* orchestrator.dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("command:settle-child-for-followup-guard"),
+            threadId: childThreadId,
+          });
+          const closedFollowupCall = yield* invoke("t3_thread_send", {
+            threadId: childThreadId,
+            message: "Do not accept follow-up on a settled child thread.",
+          });
+          expect(closedFollowupCall.isError).toBe(true);
+          const closedFollowupFailure = JSON.parse(
+            closedFollowupCall.content
+              .map((entry) => (entry.type === "text" ? entry.text : ""))
+              .join("\n"),
+          ) as { code?: string; message?: string };
+          expect(closedFollowupFailure.code).toBe("thread_not_sendable");
+          expect(closedFollowupFailure.message).toContain(parentThreadId);
+          const childAfterClosedFollowup = yield* orchestrator.getThreadProjection(childThreadId);
+          expect(childAfterClosedFollowup.thread.settledOverride).toBe("settled");
+          expect(childAfterClosedFollowup.runs).toHaveLength(childBeforeSettle.runs.length);
+
           const geminiDriverCall = yield* invoke("delegate_task", {
             task: "Verify driverKind hint",
             target: { driverKind: "gemini" },

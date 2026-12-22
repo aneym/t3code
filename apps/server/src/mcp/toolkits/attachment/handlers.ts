@@ -1,3 +1,4 @@
+import { assertNotClosedChildFollowup } from "../../closedChildGuard.ts";
 import { mcpMessageSender } from "../../messageSender.ts";
 import {
   ATTACHMENT_UPLOAD_URL_TTL_MS,
@@ -90,6 +91,7 @@ export const layer = McpToolAccess.toLayer(
                 code: "invalid_request",
                 message: "Unarchive the target thread before sending attachments.",
               });
+            yield* assertNotClosedChildFollowup({ scope, target: projection.thread });
             const attachments = yield* resolveAttachmentReferences(
               input.attachments,
               projection.messages.flatMap((message) => message.attachments),

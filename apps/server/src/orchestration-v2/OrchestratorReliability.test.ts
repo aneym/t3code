@@ -78,6 +78,19 @@ describe("RunStopReason", () => {
       "workspace_preparation_failed",
     );
     assert.equal(classifyInterruptStopReason("Provider interrupted turn"), "provider_interrupt");
+    assert.equal(classifyInterruptStopReason("Stopped by an agent"), "task_cancel");
+    assert.equal(
+      classifyInterruptStopReason(
+        'Stopped by an agent: Rails closed lane "staging audit" (b92a6051f772), and it stays closed until the person reopens it. This turn stops.',
+      ),
+      "task_cancel",
+    );
+    assert.equal(
+      classifyInterruptStopReason('Rails closed lane "staging audit" (b92a6051f772)'),
+      "task_cancel",
+    );
+    assert.equal(classifyInterruptStopReason("Stopped from Rails"), "user_cancel");
+    assert.equal(classifyInterruptStopReason("Stopped by user"), "user_cancel");
     assert.equal(classifyInterruptStopReason(undefined, "user_cancel"), "user_cancel");
   });
 
