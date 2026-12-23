@@ -938,6 +938,7 @@ type ShellThreadRow = {
   readonly restart_recovery_pending: number;
   readonly active_run_id: string | null;
   readonly active_run_status: string | null;
+  readonly active_run_provider_instance_id: string | null;
   readonly activity_run_status: string | null;
   readonly activity_run_started_at: string | null;
   readonly last_error: string | null;
@@ -1503,6 +1504,7 @@ export function threadShellFromProjection(
     latestRunCancellationReason: latestRun?.cancellationReason ?? null,
     restartRecoveryPending: false,
     activeRunId: activeRun?.id ?? null,
+    activeRunProviderInstanceId: activeRun?.providerInstanceId ?? null,
     blockedOnThreadWait: deriveBlockedOnThreadWait({ activeRun, turnItems: projection.turnItems }),
     activityRunStatus: activityRun?.status ?? null,
     activityRunStartedAt:
@@ -1627,6 +1629,7 @@ type ShellThreadState = {
   readonly latestRunCancellationReason: OrchestrationV2RunCancellationReason | null;
   readonly restartRecoveryPending: boolean;
   readonly activeRunId: RunId | null;
+  readonly activeRunProviderInstanceId: ProviderInstanceId | null;
   readonly blockedOnThreadWait: boolean;
   readonly activityRunStatus: ShellActivityRunStatus | null;
   readonly activityRunStartedAt: DateTime.Utc | null;
@@ -1807,6 +1810,7 @@ function shellFromState(input: {
     latestRunCancellationReason: input.state.latestRunCancellationReason,
     restartRecoveryPending: input.state.restartRecoveryPending,
     activeRunId: input.state.activeRunId,
+    activeRunProviderInstanceId: input.state.activeRunProviderInstanceId,
     blockedOnThreadWait: input.state.blockedOnThreadWait,
     activityRunStatus: input.state.activityRunStatus,
     activityRunStartedAt: input.state.activityRunStartedAt,
@@ -5882,6 +5886,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ) AS restart_recovery_pending,
               active.run_id AS active_run_id,
               active.status AS active_run_status,
+              active.provider_instance_id AS active_run_provider_instance_id,
               (
                 SELECT r.status
                 FROM orchestration_v2_projection_runs r
@@ -6550,6 +6555,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           latestRunCancellationReason,
           restartRecoveryPending: row.restart_recovery_pending === 1,
           activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
+          activeRunProviderInstanceId:
+            row.active_run_provider_instance_id === null
+              ? null
+              : ProviderInstanceId.make(row.active_run_provider_instance_id),
           blockedOnThreadWait: deriveBlockedOnThreadWait({
             activeRun:
               row.active_run_id === null || row.active_run_status !== "running"

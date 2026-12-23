@@ -275,6 +275,7 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
       ordinal: 2,
       status: "running" as const,
       completedAt: null,
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
     };
     yield* store.apply({
       id: EventId.make("event:thread-wait:active"),
@@ -298,6 +299,7 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
       const listed = (yield* store.getShellSnapshot()).threads.find((row) => row.id === threadId);
       for (const shell of [yield* store.getThreadShell(threadId), listed]) {
         assert.equal(shell?.activeRunId, run.id);
+        assert.equal(shell?.activeRunProviderInstanceId, run.providerInstanceId);
         assert.equal(shell?.status, "running");
         assert.equal(shell?.blockedOnThreadWait ?? false, expected);
       }

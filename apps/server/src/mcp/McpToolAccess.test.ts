@@ -5,6 +5,7 @@ import {
   OrchestratorMcpFailure,
   ProviderInstanceId,
   ProviderInteractionMode,
+  RunId,
   RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
@@ -327,6 +328,37 @@ it.effect.each([
       ),
     ),
   ),
+);
+
+it.effect(
+  "lets a quota-fallback run act on its fallback provider and refuses the pinned provider",
+  () => {
+    const fallbackThreadId = ThreadId.make("thread:quota-fallback");
+    const fallbackShell = {
+      ...liveThreadShell(fallbackThreadId, { activeRunId: RunId.make("run:2") }),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      activeRunProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+    };
+    const asProvider = (providerInstanceId: string) => ({
+      ...threadCaller(fallbackThreadId),
+      thread: {
+        ...threadCaller(fallbackThreadId).thread!,
+        providerInstanceId: ProviderInstanceId.make(providerInstanceId),
+      },
+    });
+    const server = probeServer(
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: (threadId) =>
+          Effect.succeed(
+            threadId === fallbackThreadId ? fallbackShell : (shells.get(threadId) ?? null),
+          ),
+      }),
+    );
+    return Effect.gen(function* () {
+      expect(yield* call("acts_as_caller", asProvider("claudeAgent"))).toBe("ran");
+      expect(yield* call("acts_as_caller", asProvider("codex"))).toBe("parent_not_active");
+    }).pipe(Effect.provide(server));
+  },
 );
 
 it("refuses a declaration or handlers layer that only wears another's fields", () => {

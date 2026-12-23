@@ -2112,6 +2112,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   latestRunCancellationReason: Schema.optional(Schema.NullOr(OrchestrationV2RunCancellationReason)),
   restartRecoveryPending: Schema.optional(Schema.Boolean),
   activeRunId: Schema.NullOr(RunId),
+  activeRunProviderInstanceId: Schema.optional(Schema.NullOr(ProviderInstanceId)),
   activityRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   activityRunStatus: Schema.optional(
     Schema.NullOr(Schema.Literals(["preparing", "starting", "running", "waiting"])),

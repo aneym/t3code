@@ -149,22 +149,44 @@ export const assertTargetWithinLimits = (
     ),
   );
 
+type CallerShell = Pick<
+  OrchestrationV2ThreadShell,
+  | "archivedAt"
+  | "activeRunId"
+  | "activeRunProviderInstanceId"
+  | "providerInstanceId"
+  | "pendingBackgroundTasks"
+>;
+
+const runProviderInstanceId = (shell: CallerShell) =>
+  shell.activeRunId !== null
+    ? (shell.activeRunProviderInstanceId ?? shell.providerInstanceId)
+    : shell.providerInstanceId;
+
+const hasPendingSubagentFor = (
+  shell: CallerShell,
+  providerInstanceId: ProviderInstanceId | undefined,
+) =>
+  shell.pendingBackgroundTasks?.some(
+    (task) => task.kind === "subagent" && task.providerInstanceId === providerInstanceId,
+  ) ?? false;
+
+export const callerOwnsShell = (
+  shell: CallerShell,
+  providerInstanceId: ProviderInstanceId | undefined,
+) =>
+  runProviderInstanceId(shell) === providerInstanceId ||
+  hasPendingSubagentFor(shell, providerInstanceId);
+
 /** Background subagents retain credentials until provider exit; archived threads and other instances cannot act. */
 export const isLiveCallerShell = (
-  shell: Pick<
-    OrchestrationV2ThreadShell,
-    "archivedAt" | "activeRunId" | "providerInstanceId" | "pendingBackgroundTasks"
-  > | null,
+  shell: CallerShell | null,
   providerInstanceId: ProviderInstanceId | undefined,
 ) =>
   shell !== null &&
   shell.archivedAt === null &&
-  shell.providerInstanceId === providerInstanceId &&
-  (shell.activeRunId !== null ||
-    (shell.pendingBackgroundTasks?.some(
-      (task) => task.kind === "subagent" && task.providerInstanceId === providerInstanceId,
-    ) ??
-      false));
+  (shell.activeRunId !== null || hasPendingSubagentFor(shell, providerInstanceId)) &&
+  callerOwnsShell(shell, providerInstanceId);
 
 /** Thread callers need a live run or its background subagent in an unarchived thread. OAuth clients rely on their session and ceiling. */
 export function assertLiveCaller({ caller, scope }: Caller) {
