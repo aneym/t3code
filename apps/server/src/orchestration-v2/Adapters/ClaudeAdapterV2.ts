@@ -502,6 +502,12 @@ export interface ClaudeAgentSdkQuerySession extends ClaudeMcpQuery<ClaudeAgentSd
   readonly setPermissionMode: (
     mode: PermissionMode,
   ) => Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
+  readonly setMcpServers?: (
+    mcpServers: NonNullable<ClaudeQueryOptions["mcpServers"]>,
+  ) => Effect.Effect<
+    { readonly failedServers: ReadonlyArray<string> },
+    ClaudeAgentSdkQueryRunnerError
+  >;
   readonly stopTask: (taskId: string) => Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
   readonly backgroundTasks: (
     toolUseId: string,
@@ -746,6 +752,14 @@ export type ClaudeAgentSdkProtocolLogEvent =
       readonly payload: {
         readonly type: "query.set_permission_mode";
         readonly mode: PermissionMode;
+      };
+    }
+  | {
+      readonly direction: "outgoing";
+      readonly stage: "decoded";
+      readonly payload: {
+        readonly type: "query.set_mcp_servers";
+        readonly servers: ReadonlyArray<string>;
       };
     }
   | {
@@ -1061,6 +1075,39 @@ export const layerQueryRunner: Layer.Layer<
             });
             return child;
           };
+          const registerMcpServers = Effect.fnUntraced(function* (
+            queryRuntime: ClaudeQuery,
+            servers: NonNullable<ClaudeQueryOptions["mcpServers"]>,
+          ) {
+            // Errors and mcp_status can echo headers; log only server names.
+            const failedServers = yield* Effect.tryPromise(() =>
+              queryRuntime.setMcpServers(servers),
+            ).pipe(
+              Effect.map((result) => Object.keys(result.errors)),
+              Effect.orElseSucceed(() => Object.keys(servers)),
+              Effect.timeoutOrElse({
+                duration: CLAUDE_MCP_REGISTRATION_TIMEOUT,
+                orElse: () =>
+                  Effect.logWarning("orchestration-v2.claude-mcp-registration-timeout", {
+                    threadId: input.threadId,
+                    providerSessionId: input.providerSessionId,
+                  }).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        queryRunnerError(new ClaudeMcpRegistrationTimeoutError(), "setMcpServers"),
+                      ),
+                    ),
+                  ),
+              }),
+            );
+            if (failedServers.length > 0) {
+              yield* Effect.logWarning("orchestration-v2.claude-mcp-servers-unavailable", {
+                threadId: input.threadId,
+                servers: failedServers,
+              });
+            }
+            return { failedServers };
+          });
           const queryRuntime = yield* Effect.uninterruptibleMask((restore) =>
             Effect.try({
               try: () =>
@@ -1074,39 +1121,7 @@ export const layerQueryRunner: Layer.Layer<
                 restore(
                   Effect.gen(function* () {
                     if (mcpServers !== undefined) {
-                      // Errors and mcp_status can echo headers; log only server names.
-                      const failed = yield* Effect.tryPromise(() =>
-                        queryRuntime.setMcpServers(mcpServers),
-                      ).pipe(
-                        Effect.map((result) => Object.keys(result.errors)),
-                        Effect.orElseSucceed(() => Object.keys(mcpServers)),
-                        Effect.timeoutOrElse({
-                          duration: CLAUDE_MCP_REGISTRATION_TIMEOUT,
-                          orElse: () =>
-                            Effect.logWarning("orchestration-v2.claude-mcp-registration-timeout", {
-                              threadId: input.threadId,
-                              providerSessionId: input.providerSessionId,
-                            }).pipe(
-                              Effect.andThen(
-                                Effect.fail(
-                                  queryRunnerError(
-                                    new ClaudeMcpRegistrationTimeoutError(),
-                                    "setMcpServers",
-                                  ),
-                                ),
-                              ),
-                            ),
-                        }),
-                      );
-                      if (failed.length > 0) {
-                        yield* Effect.logWarning(
-                          "orchestration-v2.claude-mcp-servers-unavailable",
-                          {
-                            threadId: input.threadId,
-                            servers: failed,
-                          },
-                        );
-                      }
+                      yield* registerMcpServers(queryRuntime, mcpServers);
                     }
                     yield* logProtocolEvent({
                       direction: "outgoing",
@@ -1221,6 +1236,19 @@ export const layerQueryRunner: Layer.Layer<
                     payload: {
                       type: "query.set_permission_mode",
                       mode,
+                    },
+                  }),
+                ),
+              ),
+            setMcpServers: (servers) =>
+              registerMcpServers(queryRuntime, servers).pipe(
+                Effect.tap(() =>
+                  logProtocolEvent({
+                    direction: "outgoing",
+                    stage: "decoded",
+                    payload: {
+                      type: "query.set_mcp_servers",
+                      servers: Object.keys(servers),
                     },
                   }),
                 ),
@@ -2674,7 +2702,42 @@ function claudeRuntimeQueryPolicyKey(policy: ClaudeRuntimeQueryPolicy): string {
   });
 }
 
+function claudeT3McpAuthorizationHeader(
+  mcpServers: ClaudeQueryOptions["mcpServers"],
+): string | undefined {
+  const t3Code = mcpServers?.["t3-code"];
+  if (t3Code === undefined || t3Code.type !== "http" || t3Code.headers === undefined) {
+    return undefined;
+  }
+  for (const [key, value] of Object.entries(t3Code.headers)) {
+    if (key.toLowerCase() === "authorization") {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function claudePolicyMcpServers(
+  mcpServers: ClaudeQueryOptions["mcpServers"],
+): ClaudeQueryOptions["mcpServers"] {
+  if (mcpServers === undefined) return undefined;
+  const t3Code = mcpServers["t3-code"];
+  if (t3Code === undefined || t3Code.type !== "http" || t3Code.headers === undefined) {
+    return mcpServers;
+  }
+  const otherHeaders = Object.fromEntries(
+    Object.entries(t3Code.headers).filter(([key]) => key.toLowerCase() !== "authorization"),
+  );
+  const { headers: _headers, ...rest } = t3Code;
+  return {
+    ...mcpServers,
+    "t3-code": Object.keys(otherHeaders).length === 0 ? rest : { ...rest, headers: otherHeaders },
+  };
+}
+
 // Live-query reuse must include MCP pre-approvals, which can differ for the same policy key.
+// Exclude the ephemeral t3-code Authorization token so credential rotation refreshes in place
+// instead of forcing query replacement while keeping URL, server, and other header changes intact.
 function claudeEffectiveQueryPolicyKey(
   queryPolicy: ClaudeRuntimeQueryPolicy,
   mcpOverrides: {
@@ -2689,7 +2752,7 @@ function claudeEffectiveQueryPolicyKey(
         ? {}
         : { allowedTools: mcpOverrides.allowedTools }),
     }),
-    mcpServers: mcpOverrides.mcpServers,
+    mcpServers: claudePolicyMcpServers(mcpOverrides.mcpServers),
   });
 }
 
@@ -4007,6 +4070,7 @@ interface ClaudeLiveQueryContext {
   readonly nativeThreadId: string;
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
+  t3CodeAuthorizationHeader: string | undefined;
   selection: CompiledClaudeModelSelection;
   readonly closed: Deferred.Deferred<void, never>;
   lastTurn: ActiveClaudeTurnContext | null;
@@ -4649,8 +4713,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     getCapabilities: Effect.fn("ClaudeAdapterV2.getCapabilities")(function () {
       return Effect.succeed(ClaudeProviderCapabilitiesV2);
     }),
-    planSelectionTransition: Effect.fn("ClaudeAdapterV2.planSelectionTransition")(function () {
-      return Effect.succeed(turnScopedSelectionTransition());
+    planSelectionTransition: Effect.fn("ClaudeAdapterV2.planSelectionTransition")(function (input) {
+      return Effect.succeed(
+        canApplyClaudeSelectionLive(
+          compileClaudeModelSelection(input.current),
+          compileClaudeModelSelection(input.target),
+        )
+          ? turnScopedSelectionTransition()
+          : ({ type: "restart_session" } as const),
+      );
     }),
     openSession: Effect.fn("ClaudeAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
@@ -10320,6 +10391,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : { allowedTools: queryPolicy.allowedTools }),
           });
           const queryPolicyKey = claudeEffectiveQueryPolicyKey(queryPolicy, mcpOverrides);
+          const nextT3CodeAuthorizationHeader = claudeT3McpAuthorizationHeader(
+            mcpOverrides.mcpServers,
+          );
+          const refreshLiveMcpAuth = Effect.fnUntraced(function* (live: ClaudeLiveQueryContext) {
+            if (
+              live.stopping ||
+              mcpOverrides.mcpServers === undefined ||
+              live.t3CodeAuthorizationHeader === nextT3CodeAuthorizationHeader ||
+              live.query.setMcpServers === undefined
+            ) {
+              return;
+            }
+            const { failedServers } = yield* live.query.setMcpServers(mcpOverrides.mcpServers);
+            if (!failedServers.includes("t3-code")) {
+              live.t3CodeAuthorizationHeader = nextT3CodeAuthorizationHeader;
+            }
+          });
           const compiledSelection = compileClaudeModelSelection(turnInput.modelSelection);
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
@@ -10329,6 +10417,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.nativeThreadId === nativeThreadId &&
             isClaudeProviderContinuationTurn(turnInput)
           ) {
+            if (existing.queryPolicyKey === queryPolicyKey) {
+              yield* refreshLiveMcpAuth(existing);
+            }
             return existing;
           }
           if (
@@ -10360,6 +10451,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.queryPolicyKey === queryPolicyKey &&
             existing.selection.queryIdentity === compiledSelection.queryIdentity
           ) {
+            yield* refreshLiveMcpAuth(existing);
             // A denied ExitPlanMode leaves Claude in plan mode. Restore only from plan:
             // Auto/default may reflect a policy restriction that forbids restoring bypass.
             if (existing.permissionMode === "plan" && existing.openedPermissionMode !== "plan") {
@@ -10502,6 +10594,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             nativeThreadId,
             query: querySession,
             queryPolicyKey,
+            t3CodeAuthorizationHeader: nextT3CodeAuthorizationHeader,
             selection: compiledSelection,
             closed,
             lastTurn: null,

@@ -1,6 +1,7 @@
 import {
   CommandId,
   ProviderInstanceId,
+  ThreadId,
   type RunId,
   type ModelSelection,
   type OrchestrationV2ProviderThread,
@@ -30,6 +31,18 @@ export class OrchestratorProviderAdapterError extends Schema.TaggedError<Orchest
   }
 }
 
+export class ThreadBackgroundWorkBlocksSelectionChangeError extends Schema.TaggedError<ThreadBackgroundWorkBlocksSelectionChangeError>()(
+  "ThreadBackgroundWorkBlocksSelectionChangeError",
+  {
+    commandId: CommandId,
+    threadId: ThreadId,
+  },
+) {
+  override get message(): string {
+    return "The agent is still running background tasks, and this model or provider change requires restarting its session. Wait for them to finish, or stop the thread, then try again.";
+  }
+}
+
 export const makeThreadSelectionPlanner = Effect.gen(function* () {
   const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const switches = yield* ProviderSwitchService.ProviderSwitchServiceV2;
@@ -39,6 +52,7 @@ export const makeThreadSelectionPlanner = Effect.gen(function* () {
     readonly projection: ProjectionStore.ProjectionThreadProviderContext;
     readonly targetModelSelection: ModelSelection;
     readonly startingRunId?: RunId;
+    readonly rejectWhenBackgroundWorkPending?: boolean;
   }) {
     yield* adapters.get(input.targetModelSelection.instanceId).pipe(
       Effect.mapError(
@@ -51,28 +65,17 @@ export const makeThreadSelectionPlanner = Effect.gen(function* () {
       ),
     );
     const plan = yield* switches.plan(input);
-    if (plan.releaseProviderSessionIds.length === 0) return plan;
+    const requiresSessionReplacement =
+      plan.releaseProviderSessionIds.length > 0 ||
+      plan.transition.type === "restart_and_resume" ||
+      plan.transition.type === "create_with_handoff";
+    if (!requiresSessionReplacement) return plan;
     const { runs, providerThreads, nodes, turnItems } = yield* store.getThreadRecords(
       input.projection.thread.id,
       ["runs", "providerThreads", "nodes", "turnItems"],
     );
-    const sessionBusy =
-      runs.some(
-        (run) =>
-          run.id !== input.startingRunId &&
-          ["queued", "preparing", "starting", "running", "waiting"].includes(run.status),
-      ) ||
-      providerThreads.some(
-        (thread) =>
-          (thread.pendingBackgroundTasks?.length ?? 0) > 0 ||
-          (thread.ownerNodeId !== null &&
-            nodes.some(
-              (node) =>
-                node.id === thread.ownerNodeId &&
-                ["pending", "running", "waiting"].includes(node.status),
-            )),
-      );
-    return sessionBusy ||
+    const hasPendingBackgroundWork =
+      providerThreads.some((thread) => (thread.pendingBackgroundTasks?.length ?? 0) > 0) ||
       derivePendingBackgroundWork({
         runs,
         hasActiveRun: false,
@@ -80,7 +83,30 @@ export const makeThreadSelectionPlanner = Effect.gen(function* () {
         turnItems,
         latestRun: runs.findLast((run) => run.id !== input.startingRunId),
         activeProviderThreadId: input.projection.thread.activeProviderThreadId,
-      }).length > 0
+      }).length > 0;
+    if (input.rejectWhenBackgroundWorkPending === true && hasPendingBackgroundWork) {
+      return yield* new ThreadBackgroundWorkBlocksSelectionChangeError({
+        commandId: input.commandId,
+        threadId: input.projection.thread.id,
+      });
+    }
+    if (plan.releaseProviderSessionIds.length === 0) return plan;
+    const hasActiveRun =
+      runs.some(
+        (run) =>
+          run.id !== input.startingRunId &&
+          ["queued", "preparing", "starting", "running", "waiting"].includes(run.status),
+      ) ||
+      providerThreads.some(
+        (thread) =>
+          thread.ownerNodeId !== null &&
+          nodes.some(
+            (node) =>
+              node.id === thread.ownerNodeId &&
+              ["pending", "running", "waiting"].includes(node.status),
+          ),
+      );
+    return hasActiveRun || hasPendingBackgroundWork
       ? { ...plan, releaseProviderSessionIds: [] }
       : plan;
   });

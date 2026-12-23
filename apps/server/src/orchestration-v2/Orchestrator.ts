@@ -25,6 +25,7 @@ import { restartDispatchAllowed } from "./RestartDispatchPolicy.ts";
 import {
   makeThreadSelectionPlanner,
   OrchestratorProviderAdapterError,
+  ThreadBackgroundWorkBlocksSelectionChangeError,
 } from "./ThreadSessionTransitions.ts";
 import {
   canReleaseQueueHold,
@@ -243,6 +244,9 @@ import {
 } from "./OrchestratorErrors.ts";
 const isOrchestratorProjectionError = Schema.is(OrchestratorProjectionError);
 const isOrchestratorProviderAdapterError = Schema.is(OrchestratorProviderAdapterError);
+const isThreadBackgroundWorkBlocksSelectionChangeError = Schema.is(
+  ThreadBackgroundWorkBlocksSelectionChangeError,
+);
 
 export interface OrchestratorV2DispatchResult {
   readonly sequence: number;
@@ -3262,6 +3266,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             commandId: command.commandId,
             projection: providerContext!,
             targetModelSelection: command.modelSelection,
+            rejectWhenBackgroundWorkPending: true,
           }).pipe(
             Effect.mapError((cause) =>
               isOrchestratorProviderAdapterError(cause)
@@ -3269,7 +3274,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 : new OrchestratorDispatchError({
                     commandId: command.commandId,
                     commandType: command.type,
-                    cause,
+                    cause: isThreadBackgroundWorkBlocksSelectionChangeError(cause)
+                      ? cause.message
+                      : cause,
                   }),
             ),
           )

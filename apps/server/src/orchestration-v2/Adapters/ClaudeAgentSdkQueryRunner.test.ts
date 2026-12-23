@@ -206,6 +206,66 @@ it.effect("reopens a stalled MCP registration before delivering the resumed prom
   ),
 );
 
+it.effect("refreshes MCP servers in place without logging authorization headers", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const protocolLogs: Array<unknown> = [];
+      const setMcpServers = vi
+        .fn()
+        .mockResolvedValueOnce({ added: ["t3-code"], removed: [], errors: {} })
+        .mockResolvedValueOnce({ added: ["t3-code"], removed: [], errors: {} })
+        .mockResolvedValueOnce({ added: [], removed: [], errors: { "t3-code": "auth failed" } });
+      const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(
+        () =>
+          ({
+            setMcpServers,
+            close: vi.fn(),
+            [Symbol.asyncDispose]: async () => {},
+          }) as unknown as ClaudeSdk.Query,
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+
+      const runnerLayer = layerQueryRunner.pipe(
+        Layer.provide(PortScanner.layerTest),
+        Layer.provide(
+          Layer.succeed(ProviderEventLoggers, {
+            native: {
+              filePath: "/dev/null",
+              write: (event) =>
+                Effect.sync(() => {
+                  protocolLogs.push(event);
+                }),
+              close: () => Effect.void,
+            },
+            canonical: undefined,
+          }),
+        ),
+        Layer.provide(NodeServices.layer),
+      );
+      const session = yield* Effect.gen(function* () {
+        const runner = yield* ClaudeAgentSdkQueryRunner;
+        return yield* runner.open(resumedMcpQueryInput);
+      }).pipe(Effect.provide(runnerLayer));
+      yield* Effect.addFinalizer(() => session.close.pipe(Effect.orDie));
+
+      assert.isDefined(session.setMcpServers);
+      const rotated = {
+        "t3-code": {
+          type: "http" as const,
+          url: "http://localhost:3773/mcp",
+          headers: { Authorization: "Bearer secret-rotated-token" },
+        },
+      };
+      assert.deepEqual(yield* session.setMcpServers!(rotated), { failedServers: [] });
+      assert.deepEqual(yield* session.setMcpServers!(rotated), { failedServers: ["t3-code"] });
+      assert.equal(setMcpServers.mock.calls.length, 3);
+      assert.deepEqual(setMcpServers.mock.calls[1], [rotated]);
+      assert.notInclude(JSON.stringify(protocolLogs), "secret-rotated-token");
+      assert.include(JSON.stringify(protocolLogs), "query.set_mcp_servers");
+    }),
+  ),
+);
+
 it.effect.each([true, false])("only retries after confirmed process exit: %s", (exits) =>
   Effect.scoped(
     Effect.gen(function* () {

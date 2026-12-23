@@ -1,10 +1,15 @@
-import type { SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  Options as ClaudeQueryOptions,
+  SDKMessage,
+  SDKUserMessage,
+} from "@anthropic-ai/claude-agent-sdk";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   ClaudeSettings,
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -14,9 +19,11 @@ import {
   ThreadId,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -474,6 +481,454 @@ it.effect.each(deliveries)(
           Effect.provide(
             ProviderReplayHarness.layerWithRegistry(
               { name: "claude-automatic-delivery" },
+              ProviderAdapterRegistry.layerSingle(adapter),
+              { runEffectWorker: false },
+            ),
+          ),
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "reuses the live Claude query and refreshes t3-code MCP auth in place while background work is pending",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("claude-mcp-auth-refresh");
+        const threadId = ThreadId.make("thread:claude-mcp-auth-refresh");
+        const environmentId = EnvironmentId.make("env:claude-mcp-auth-refresh");
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const sdkMessages = yield* Queue.unbounded<SDKMessage>();
+        const openedOptions: Array<ClaudeQueryOptions> = [];
+        const setMcpServersCalls: Array<NonNullable<ClaudeQueryOptions["mcpServers"]>> = [];
+
+        yield* mcpSessions.set({
+          environmentId,
+          threadId,
+          providerSessionId: "mcp-session-1",
+          providerInstanceId: modelSelection.instanceId,
+          endpoint: "http://127.0.0.1:3773/mcp",
+          authorizationHeader: "Bearer token-initial",
+          browserToolsAvailable: false,
+        });
+
+        const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          instanceId: modelSelection.instanceId,
+          settings,
+          environment: {},
+          attachmentsDir: cwd,
+          fileSystem: yield* FileSystem.FileSystem,
+          path: yield* Path.Path,
+          crypto: yield* Crypto.Crypto,
+          idAllocator: yield* IdAllocator.IdAllocatorV2,
+          queryRunner: {
+            allocateSessionId: Effect.succeed(sessionId),
+            open: ({ options }) =>
+              Effect.sync(() => {
+                openedOptions.push(options);
+                return {
+                  messages: Stream.fromQueue(sdkMessages),
+                  offer: () => Effect.void,
+                  setModel: () => Effect.void,
+                  applyFlagSettings: () => Effect.void,
+                  setPermissionMode: () => Effect.void,
+                  setMcpServers: (servers) =>
+                    Effect.sync(() => {
+                      setMcpServersCalls.push(servers);
+                      return { failedServers: [] };
+                    }),
+                  backgroundTasks: () => Effect.succeed(true),
+                  stopTask: () => Effect.void,
+                  interrupt: Effect.void,
+                  close: Effect.void,
+                };
+              }),
+            forkSession: () => Effect.die("unused"),
+            subagentLaunchToolUseId: () => Effect.succeed(null),
+            assertComplete: Effect.void,
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter(predicate),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("mcp-auth:create"),
+            threadId,
+            projectId: ProjectId.make("project:claude-mcp-auth-refresh"),
+            title: "Claude MCP auth refresh",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          const firstRunning = yield* watch(
+            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("mcp-auth:turn-1"),
+            threadId,
+            messageId: MessageId.make("mcp-auth:turn-1"),
+            text: "Start a background worker",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(firstRunning);
+
+          const bgTracked = yield* watch(
+            (event) =>
+              event.type === "provider-thread.updated" &&
+              (event.payload.pendingBackgroundTasks?.length ?? 0) > 0,
+          );
+          const firstFinished = yield* watch(
+            (event) => event.type === "run.updated" && event.payload.status === "waiting",
+          );
+          yield* Queue.offer(
+            sdkMessages,
+            frame({
+              type: "system",
+              subtype: "task_started",
+              uuid: "task-started-1",
+              session_id: sessionId,
+              task_id: "bg-task-1",
+              description: "background worker",
+              task_type: "local_bash",
+            }),
+          );
+          yield* Queue.offer(sdkMessages, result("turn-1-done", false));
+          yield* Fiber.join(bgTracked);
+          yield* Fiber.join(firstFinished);
+          yield* worker.drain();
+          assert.equal(openedOptions.length, 1);
+          const initialT3 = openedOptions[0]?.mcpServers?.["t3-code"];
+          assert.ok(initialT3 !== undefined && initialT3.type === "http");
+          assert.equal(initialT3.headers?.Authorization, "Bearer token-initial");
+
+          // Rotate the ephemeral t3-code Authorization token on the same endpoint.
+          yield* mcpSessions.set({
+            environmentId,
+            threadId,
+            providerSessionId: "mcp-session-2",
+            providerInstanceId: modelSelection.instanceId,
+            endpoint: "http://127.0.0.1:3773/mcp",
+            authorizationHeader: "Bearer token-rotated",
+            browserToolsAvailable: false,
+          });
+
+          const secondRunning = yield* watch(
+            (event) =>
+              event.type === "provider-turn.updated" &&
+              event.payload.ordinal === 2 &&
+              event.payload.status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("mcp-auth:turn-2"),
+            threadId,
+            messageId: MessageId.make("mcp-auth:turn-2"),
+            text: "Check status with rotated MCP auth",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          const afterSecondDispatch = yield* orchestrator.getThreadProjection(threadId);
+          const secondError = afterSecondDispatch.turnItems.find((item) => item.type === "error");
+          if (secondError?.type === "error") {
+            return assert.fail(`turn 2 failed unexpectedly: ${secondError.failure.message}`);
+          }
+          yield* Fiber.join(secondRunning);
+          assert.equal(openedOptions.length, 1);
+          assert.equal(setMcpServersCalls.length, 1);
+          const refreshedT3 = setMcpServersCalls[0]?.["t3-code"];
+          assert.ok(refreshedT3 !== undefined && refreshedT3.type === "http");
+          assert.equal(refreshedT3.headers?.Authorization, "Bearer token-rotated");
+
+          const secondFinished = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.ordinal === 2 &&
+              event.payload.status === "waiting",
+          );
+          yield* Queue.offer(sdkMessages, result("turn-2-done", false));
+          yield* Fiber.join(secondFinished);
+          yield* worker.drain();
+
+          // A real MCP endpoint change must still change the policy key and block replacement.
+          yield* mcpSessions.set({
+            environmentId,
+            threadId,
+            providerSessionId: "mcp-session-3",
+            providerInstanceId: modelSelection.instanceId,
+            endpoint: "http://127.0.0.1:4999/mcp",
+            authorizationHeader: "Bearer token-rotated",
+            browserToolsAvailable: false,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("mcp-auth:turn-3"),
+            threadId,
+            messageId: MessageId.make("mcp-auth:turn-3"),
+            text: "Attempt turn after endpoint change",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          assert.equal(openedOptions.length, 1);
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          const thirdRun = after.runs.find((run) => run.ordinal === 3);
+          const thirdError = after.turnItems.find(
+            (item) => item.runId === thirdRun?.id && item.type === "error",
+          );
+          assert.equal(thirdRun?.status, "failed");
+          assert.include(
+            thirdError?.type === "error" ? thirdError.failure.message : "",
+            "Claude is still running background agents or commands",
+          );
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "claude-mcp-auth-refresh" },
+              ProviderAdapterRegistry.layerSingle(adapter),
+              { runEffectWorker: false },
+            ),
+          ),
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            Layer.fresh(McpProviderSessions.layer),
+            NodeServices.layer,
+          ),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "rejects incompatible Claude selection changes while background work is pending without poisoning the next turn",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("claude-selection-bg-work");
+        const threadId = ThreadId.make("thread:claude-selection-bg-work");
+        const sdkMessages = yield* Queue.unbounded<SDKMessage>();
+        let openCount = 0;
+        const setModelCalls: string[] = [];
+        const initialSonnetSelection = {
+          instanceId: modelSelection.instanceId,
+          model: "claude-sonnet-4-6",
+          options: [{ id: "effort", value: "medium" }],
+        };
+        const compatibleOpusSelection = {
+          instanceId: modelSelection.instanceId,
+          model: "claude-opus-4-6",
+          options: [{ id: "effort", value: "high" }],
+        };
+
+        const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          instanceId: modelSelection.instanceId,
+          settings,
+          environment: {},
+          attachmentsDir: cwd,
+          fileSystem: yield* FileSystem.FileSystem,
+          path: yield* Path.Path,
+          crypto: yield* Crypto.Crypto,
+          idAllocator: yield* IdAllocator.IdAllocatorV2,
+          queryRunner: {
+            allocateSessionId: Effect.succeed(sessionId),
+            open: () =>
+              Effect.sync(() => {
+                openCount += 1;
+                return {
+                  messages: Stream.fromQueue(sdkMessages),
+                  offer: () => Effect.void,
+                  setModel: (model) =>
+                    Effect.sync(() => {
+                      if (model !== undefined) setModelCalls.push(model);
+                    }),
+                  applyFlagSettings: () => Effect.void,
+                  setPermissionMode: () => Effect.void,
+                  backgroundTasks: () => Effect.succeed(true),
+                  stopTask: () => Effect.void,
+                  interrupt: Effect.void,
+                  close: Effect.void,
+                };
+              }),
+            forkSession: () => Effect.die("unused"),
+            subagentLaunchToolUseId: () => Effect.succeed(null),
+            assertComplete: Effect.void,
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter(predicate),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("claude-sel:create"),
+            threadId,
+            projectId: ProjectId.make("project:claude-selection-bg-work"),
+            title: "Claude selection background work",
+            modelSelection: initialSonnetSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          const firstRunning = yield* watch(
+            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("claude-sel:turn-1"),
+            threadId,
+            messageId: MessageId.make("claude-sel:turn-1"),
+            text: "Start background task",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(firstRunning);
+
+          const bgTracked = yield* watch(
+            (event) =>
+              event.type === "provider-thread.updated" &&
+              (event.payload.pendingBackgroundTasks?.length ?? 0) > 0,
+          );
+          const firstFinished = yield* watch(
+            (event) => event.type === "run.updated" && event.payload.status === "waiting",
+          );
+          yield* Queue.offer(
+            sdkMessages,
+            frame({
+              type: "system",
+              subtype: "task_started",
+              uuid: "task-started-sel",
+              session_id: sessionId,
+              task_id: "bg-task-sel",
+              description: "background worker",
+              task_type: "local_bash",
+            }),
+          );
+          yield* Queue.offer(sdkMessages, result("turn-1-sel-done", false));
+          yield* Fiber.join(bgTracked);
+          yield* Fiber.join(firstFinished);
+          yield* worker.drain();
+
+          // Switching to a model that clears effort requires a process restart and must be rejected while bg work runs.
+          const incompatibleExit = yield* Effect.exit(
+            orchestrator.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make("claude-sel:incompatible-haiku"),
+              threadId,
+              modelSelection: {
+                instanceId: modelSelection.instanceId,
+                model: "claude-haiku-4-5-20251001",
+                options: [{ id: "thinking", value: true }],
+              },
+            }),
+          );
+          if (!Exit.isFailure(incompatibleExit)) {
+            return assert.fail("expected incompatible Claude selection to fail while bg work runs");
+          }
+          assert.include(Cause.pretty(incompatibleExit.cause), "background tasks");
+          assert.deepEqual(
+            (yield* orchestrator.getThreadProjection(threadId)).thread.modelSelection,
+            initialSonnetSelection,
+          );
+
+          // Compatible live model + effort change stays allowed and applies on the reused live query.
+          yield* orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("claude-sel:compatible-opus"),
+            threadId,
+            modelSelection: compatibleOpusSelection,
+          });
+          assert.deepEqual(
+            (yield* orchestrator.getThreadProjection(threadId)).thread.modelSelection,
+            compatibleOpusSelection,
+          );
+
+          // Next turn must succeed on the reused live query without refusedBeforePrompt.
+          const secondRunning = yield* watch(
+            (event) =>
+              event.type === "provider-turn.updated" &&
+              event.payload.ordinal === 2 &&
+              event.payload.status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("claude-sel:turn-2"),
+            threadId,
+            messageId: MessageId.make("claude-sel:turn-2"),
+            text: "Continue with live-updated selection",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          const afterSecondDispatch = yield* orchestrator.getThreadProjection(threadId);
+          const secondError = afterSecondDispatch.turnItems.find((item) => item.type === "error");
+          if (secondError?.type === "error") {
+            return assert.fail(`turn 2 failed unexpectedly: ${secondError.failure.message}`);
+          }
+          yield* Fiber.join(secondRunning);
+          assert.equal(openCount, 1);
+          assert.deepEqual(setModelCalls, ["claude-opus-4-6[1m]"]);
+          const secondFinished = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.ordinal === 2 &&
+              event.payload.status === "waiting",
+          );
+          yield* Queue.offer(sdkMessages, result("turn-2-sel-done", false));
+          yield* Fiber.join(secondFinished);
+          yield* worker.drain();
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "claude-selection-bg-work" },
               ProviderAdapterRegistry.layerSingle(adapter),
               { runEffectWorker: false },
             ),

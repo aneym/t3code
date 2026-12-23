@@ -16,8 +16,10 @@ import {
   type RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -770,6 +772,190 @@ it.live.each(["active", "idle", "selection-command", "pooled", "separate-home"] 
           assert.equal(returnedThread.providerInstanceId, providerInstanceId);
           assert.isEmpty(third.contextHandoffs);
           assert.deepEqual(messages, ["first", "second", "third"]);
+        }).pipe(Effect.provide(ProviderReplayHarness.layerWithRegistry({ name }, layerRegistry)));
+      }),
+    ),
+);
+
+it.live(
+  "rejects incompatible model-selection and provider switches while background work is pending",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const name = "selection-bg-work-block";
+        const cwd = yield* checkpointWorkspace(name);
+        const threadId = ThreadId.make(`thread:${name}`);
+        const targetId = ProviderInstanceId.make("codex-restart-bg-target");
+        const state = yield* Ref.make<RestartAdapterState>({
+          activeTurn: null,
+          opened: [],
+          started: [],
+          closedSessionCount: 0,
+          failedReplacementOpen: true,
+        });
+        const adapters = [providerInstanceId, targetId].map((instanceId) =>
+          makeRestartAdapter(state, pooledCapabilities, instanceId),
+        );
+        const layerRegistry = Layer.succeed(ProviderAdapterRegistry.ProviderAdapterRegistryV2, {
+          get: (instanceId) =>
+            Effect.succeed(adapters.find((adapter) => adapter.instanceId === instanceId)!),
+          list: () => Effect.succeed([providerInstanceId, targetId]),
+          getMetadata: () =>
+            Effect.succeed({
+              driver,
+              continuationKey: "codex:home:/shared",
+              enabled: true,
+              capabilities: pooledCapabilities,
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const startSelection = {
+            instanceId: providerInstanceId,
+            model: "complete",
+          } satisfies ModelSelection;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`${name}:create`),
+            threadId,
+            projectId: ProjectId.make(`project:${name}`),
+            title: name,
+            modelSelection: startSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const completed = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) => event.type === "run.updated" && event.payload.status === "completed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${name}:first`),
+            threadId,
+            messageId: MessageId.make(`${name}:first`),
+            text: "Start background task",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(completed);
+          yield* worker.drain();
+
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          const providerThread = before.providerThreads.find(
+            (candidate) => candidate.id === before.thread.activeProviderThreadId,
+          )!;
+          const now = yield* DateTime.now;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`${name}:bg-start`),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...providerThread,
+                  pendingBackgroundTasks: [
+                    {
+                      taskId: "bg-worker-1",
+                      kind: "background_task",
+                      description: "background worker",
+                    },
+                  ],
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+
+          const incompatibleModelExit = yield* Effect.exit(
+            orchestrator.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make(`${name}:incompatible-model`),
+              threadId,
+              modelSelection: replacementSelection,
+            }),
+          );
+          if (!Exit.isFailure(incompatibleModelExit)) {
+            return assert.fail("expected incompatible model-selection.set to fail");
+          }
+          assert.include(Cause.pretty(incompatibleModelExit.cause), "background tasks");
+          assert.deepEqual(
+            (yield* orchestrator.getThreadProjection(threadId)).thread.modelSelection,
+            startSelection,
+          );
+          assert.equal((yield* Ref.get(state)).closedSessionCount, 0);
+
+          const switchExit = yield* Effect.exit(
+            orchestrator.dispatch({
+              type: "provider.switch",
+              commandId: CommandId.make(`${name}:switch`),
+              threadId,
+              modelSelection: { instanceId: targetId, model: "complete" },
+            }),
+          );
+          if (!Exit.isFailure(switchExit)) {
+            return assert.fail("expected provider.switch to fail while background work is pending");
+          }
+          assert.include(Cause.pretty(switchExit.cause), "background tasks");
+          assert.deepEqual(
+            (yield* orchestrator.getThreadProjection(threadId)).thread.modelSelection,
+            startSelection,
+          );
+
+          const compatibleSelection = {
+            ...startSelection,
+            options: [{ id: "reasoningEffort", value: "high" }],
+          } satisfies ModelSelection;
+          yield* orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make(`${name}:compatible-selection`),
+            threadId,
+            modelSelection: compatibleSelection,
+          });
+          assert.deepEqual(
+            (yield* orchestrator.getThreadProjection(threadId)).thread.modelSelection,
+            compatibleSelection,
+          );
+
+          const clearedAt = yield* DateTime.now;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`${name}:bg-done`),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: clearedAt,
+                payload: {
+                  ...providerThread,
+                  pendingBackgroundTasks: [],
+                  updatedAt: clearedAt,
+                },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make(`${name}:after-bg-done`),
+            threadId,
+            modelSelection: replacementSelection,
+          });
+          assert.deepEqual(
+            (yield* orchestrator.getThreadProjection(threadId)).thread.modelSelection,
+            replacementSelection,
+          );
         }).pipe(Effect.provide(ProviderReplayHarness.layerWithRegistry({ name }, layerRegistry)));
       }),
     ),
