@@ -5,9 +5,9 @@ import {
 
 export * from "@t3tools/client-runtime/thread-row-layout";
 
-/** Calm rows are one line: project icon, title, and a status icon. The hover card has the rest. */
+/** Calm rows are a project icon, a title of up to two lines, and a status icon. The hover card has the rest. */
 export const CALM_ROW_LAYOUT = resolveSidebarRowLayout({
-  top: ["projectIcon", "title"],
+  top: ["projectIcon", "title:wrap"],
   hidden: [
     "projectName",
     "environment",

@@ -307,6 +307,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     .join(" · ");
 
   const triggerText = props.triggerLabel ?? multipleLabel ?? triggerTitle;
+  // Calm: the composer shows the logo alone; its tooltip and the picker name the model.
+  const iconOnly =
+    props.isComposerOwned === true &&
+    props.triggerLabel === undefined &&
+    (selectedEntries ? selectedEntries.some((selection) => selection.entry) : activeEntry != null);
   const triggerTextProps = {
     className: cn(
       "min-w-0 flex-1 overflow-hidden truncate",
@@ -415,8 +420,17 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           />
         }
       >
-        <span
-          className={cn("flex min-w-0 flex-1 items-center", size === "xs" ? "gap-1" : "gap-1.5")}
+        <SharedTooltipTrigger
+          disabled={!iconOnly || isMenuOpen}
+          render={
+            <span
+              className={cn(
+                "flex min-w-0 flex-1 items-center",
+                size === "xs" ? "gap-1" : "gap-1.5",
+              )}
+            />
+          }
+          label={triggerTooltipContent}
         >
           {selectedEntries && props.triggerLabel === undefined ? (
             <span
@@ -465,7 +479,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               />
             </span>
           ) : null}
-          {props.isComposerOwned ? (
+          {iconOnly ? (
+            <span className="sr-only">{triggerText}</span>
+          ) : props.isComposerOwned ? (
             <span {...triggerTextProps}>{triggerText}</span>
           ) : (
             <SharedTooltipTrigger
@@ -475,13 +491,13 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               {triggerText}
             </SharedTooltipTrigger>
           )}
-          {props.triggerSuffix}
+          {iconOnly ? null : props.triggerSuffix}
           {selectedModel?.isUnavailable && !selectedEntries && props.triggerLabel === undefined ? (
             <Badge variant="outline" size="sm">
               <T context="badge on a model that cannot be selected">Unavailable</T>
             </Badge>
           ) : null}
-        </span>
+        </SharedTooltipTrigger>
       </PopoverTrigger>
       <PopoverPopup
         {...(props.isComposerOwned ? composerFloatingLayerProps : {})}

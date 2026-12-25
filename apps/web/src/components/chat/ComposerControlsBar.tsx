@@ -219,7 +219,7 @@ export function ComposerControlsBar(props: {
       triggerClassName={cn(
         "group/model-trigger",
         MODEL_TRIGGER_STATES,
-        composerControlsCollapsed ? "min-w-13 shrink text-xs!" : "min-w-13",
+        composerControlsCollapsed && "shrink text-xs!",
       )}
       triggerSuffix={effort.suffix}
       triggerDetail={effort.detail}

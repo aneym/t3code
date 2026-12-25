@@ -182,6 +182,7 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
         props.className,
       )}
       style={accentStyle}
+      data-provider-logo
       data-provider-accent-color={accentColor}
     >
       {isAcpRegistry ? (

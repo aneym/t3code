@@ -2916,3 +2916,12 @@ code {
 .messages-timeline-scroll:focus-visible {
   outline: none;
 }
+
+/* Calm: provider logos stay gray until hovered, and keep their color inside popovers. */
+[data-provider-logo] {
+  filter: grayscale(1);
+}
+:is(button, a, [role="button"]):is(:hover, :focus-visible, [data-popup-open]) [data-provider-logo],
+[data-slot$="-popup"] [data-provider-logo] {
+  filter: none;
+}
