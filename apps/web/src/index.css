@@ -1225,6 +1225,17 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 /* Grain texture for chrome surfaces that float above the body (see the
    --surface-grain note). Layered over the element's background-color, so it
    composes with bg-* utilities. */
+/* Message text: a step above UI text, with room between lines for long reads. */
+@utility reading-text {
+  font-size: 0.9375rem;
+  line-height: 1.65;
+}
+
+/* Fades the end of a sidebar title under the controls that hover lays over it. */
+@utility mask-row-controls {
+  mask-image: linear-gradient(to left, transparent 2.25rem, black 4rem);
+}
+
 @utility surface-grain {
   background-image: var(--surface-grain);
   background-repeat: repeat;
@@ -1243,7 +1254,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 :root {
   color-scheme: light;
   --radius: 0.5rem;
-  --background: var(--color-zinc-25);
+  /* A soft paper white: comfort on light rises with contrast, so the text darkens as the canvas dims. */
+  --background: #f7f7f6;
   --app-chrome-background: var(--background);
   --toolbar-background: var(--app-chrome-background);
   --toolbar-foreground: var(--foreground);
@@ -1252,34 +1264,34 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --toolbar-control-foreground: var(--foreground);
   --toolbar-control-hover: var(--accent);
   --surface-raised: color-mix(in srgb, var(--card) 20%, transparent);
-  --foreground: var(--color-zinc-900);
+  --foreground: #141414;
   --card: var(--color-white);
   --card-foreground: var(--color-zinc-900);
   --popover: var(--color-white);
   --popover-foreground: var(--color-zinc-900);
   --primary: oklch(0.488 0.217 264);
   --primary-foreground: var(--color-white);
-  --secondary: var(--color-zinc-50);
+  --secondary: #f0f0ef;
   --secondary-foreground: var(--color-zinc-800);
-  --muted: var(--color-zinc-50);
-  --muted-foreground: var(--color-zinc-500);
+  --muted: #f0f0ef;
+  --muted-foreground: #636363;
   --placeholder: var(--muted-foreground);
   --secondary-label: var(--muted-foreground);
   --icon-muted: var(--muted-foreground);
   /* One step past the accent, so a user turn stands off the near-white canvas. */
-  --message-surface: color-mix(in srgb, var(--color-zinc-200) 55%, var(--color-zinc-100));
+  --message-surface: #e9e9e8;
   --message-foreground: var(--foreground);
   --message-action: var(--primary);
   --message-action-foreground: var(--primary-foreground);
   --message-action-hover: color-mix(in srgb, var(--primary) 90%, var(--background));
-  --accent: var(--color-zinc-100);
+  --accent: #ebebea;
   --accent-foreground: var(--color-zinc-900);
   --error: var(--color-red-500);
   --error-foreground: var(--color-red-700);
   --tool-error-icon: var(--error);
   --error-surface: color-mix(in srgb, var(--error) 8%, transparent);
   --destructive: var(--error);
-  --border: var(--color-zinc-200);
+  --border: #e0e0df;
   --input: var(--color-zinc-300);
   --ring: var(--primary);
   --destructive-foreground: var(--error-foreground);
@@ -1301,11 +1313,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --update-foreground: var(--primary);
   /* Keep every sidebar primitive on the same light surface hierarchy, including
      portaled mobile sheets and settings navigation outside the app sidebar. */
-  --sidebar: var(--color-zinc-50);
+  --sidebar: #f0f0ef;
   --sidebar-foreground: var(--foreground);
   --sidebar-muted-foreground: var(--muted-foreground);
-  --sidebar-control-surface: var(--color-zinc-100);
-  --sidebar-row-hover: var(--color-zinc-25);
+  --sidebar-control-surface: #e8e8e7;
+  --sidebar-row-hover: #f7f7f6;
   --sidebar-row-active: var(--color-white);
   --sidebar-row-selected: var(--color-white);
   --sidebar-border: var(--border);
@@ -1319,25 +1331,25 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 
   @variant dark {
     color-scheme: dark;
-    /* The canvas is true black, matching the sidebar. Raised surfaces keep the tone they had
-       over neutral-950, so cards, popovers, and the composer still lift. Borders and hover
-       states provide separation without milky gray fills. */
-    --background: #000;
-    --surface-raised: color-mix(in srgb, var(--color-neutral-950) 97%, var(--color-white));
-    --foreground: var(--color-neutral-100);
-    --card: color-mix(in srgb, var(--color-neutral-950) 97%, var(--color-white));
-    --card-foreground: var(--color-neutral-100);
-    --popover: color-mix(in srgb, var(--color-neutral-950) 97%, var(--color-white));
-    --popover-foreground: var(--color-neutral-100);
+    /* Dark gray, not black: on a black canvas a mini-LED backlight lights only the zones behind
+       text, which halos. Text is off-white, so contrast stays moderate over long reads. Each
+       surface is one even step from the next. */
+    --background: #181818;
+    --surface-raised: #202020;
+    --foreground: #e6e6e6;
+    --card: #202020;
+    --card-foreground: var(--foreground);
+    --popover: #242424;
+    --popover-foreground: var(--foreground);
     --primary: oklch(0.571 0.21 264);
     --secondary: --alpha(var(--color-white) / 3%);
-    --secondary-foreground: var(--color-neutral-100);
+    --secondary-foreground: var(--foreground);
     --muted: --alpha(var(--color-white) / 3%);
     --muted-foreground: var(--color-neutral-400);
     --accent: --alpha(var(--color-white) / 4%);
-    --accent-foreground: var(--color-neutral-100);
+    --accent-foreground: var(--foreground);
     /* A user turn sits above the composer tone, level with the selected sidebar row. */
-    --message-surface: color-mix(in srgb, var(--color-neutral-950) 92%, var(--color-white));
+    --message-surface: #282828;
     --error: color-mix(in srgb, var(--color-red-500) 90%, var(--color-white));
     --error-foreground: var(--color-red-400);
     --tool-error-icon: #fca5a5;
@@ -1352,12 +1364,12 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     --warning-foreground: var(--color-amber-400);
     --warning-surface: color-mix(in srgb, var(--warning) 16%, transparent);
     --update-foreground: var(--color-blue-400);
-    --sidebar: var(--card);
+    --sidebar: #141414;
     --sidebar-control-surface: var(--muted);
     --sidebar-row-hover: var(--accent);
     --sidebar-row-active: var(--accent);
     --sidebar-row-selected: var(--muted);
-    --sidebar-stage-fade: var(--card);
+    --sidebar-stage-fade: var(--sidebar);
     --terminal-cursor: rgb(180 203 255);
     --terminal-selection-background: rgb(180 203 255 / 25%);
   }
@@ -1367,34 +1379,34 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
    zinc hierarchy: zinc-50 navigation, zinc-25 hover, and white selected/raised
    surfaces. */
 [data-app-sidebar] {
-  --background: var(--color-zinc-25);
-  --foreground: var(--color-zinc-900);
+  --background: #f7f7f6;
+  --foreground: #141414;
   --card: var(--color-white);
   --card-foreground: var(--color-zinc-900);
-  --accent: var(--color-zinc-100);
+  --accent: #e8e8e7;
   --accent-foreground: var(--color-zinc-900);
-  --muted: var(--color-zinc-50);
-  --muted-foreground: var(--color-zinc-500);
-  --border: var(--color-zinc-200);
+  --muted: #f0f0ef;
+  --muted-foreground: #636363;
+  --border: #e0e0df;
   --input: var(--color-zinc-300);
-  --sidebar: var(--color-zinc-50);
-  --sidebar-foreground: var(--color-zinc-900);
-  --sidebar-muted-foreground: var(--color-zinc-500);
-  --sidebar-control-surface: var(--color-zinc-100);
-  --sidebar-row-hover: var(--color-zinc-25);
+  --sidebar: #f0f0ef;
+  --sidebar-foreground: #141414;
+  --sidebar-muted-foreground: #636363;
+  --sidebar-control-surface: #e8e8e7;
+  --sidebar-row-hover: #f7f7f6;
   --sidebar-row-active: var(--color-white);
   --sidebar-row-selected: var(--color-white);
-  --sidebar-border: var(--color-zinc-200);
+  --sidebar-border: #e0e0df;
   --sidebar-stage-fade: var(--sidebar);
 
   @variant dark {
-    --background: #000;
-    --foreground: #f1f3f7;
-    --card: #000;
+    --background: #141414;
+    --foreground: #e6e6e6;
+    --card: #141414;
     --card-foreground: var(--foreground);
-    --accent: #191a1d;
-    --accent-foreground: #f7f9ff;
-    --muted: #0a0a0a;
+    --accent: #232323;
+    --accent-foreground: #f0f0f0;
+    --muted: #1c1c1c;
     --muted-foreground: #a3a3a3;
     --border: rgb(255 255 255 / 8%);
     --input: rgb(255 255 255 / 18%);
@@ -1934,7 +1946,8 @@ body {
    card) must opt in via the surface-grain utility, or they lose the
    grain's subtle brightening and stand out against the body. */
 :root {
-  --surface-grain: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.035'/%3E%3C/svg%3E");
+  /* Flat surfaces: no texture behind text. Branded themes below may still set one. */
+  --surface-grain: none;
   --surface-grain-size: 256px 256px;
 }
 
@@ -2073,7 +2086,7 @@ code {
 .chat-markdown .chat-markdown-table-container,
 .composer-tiptap ul,
 .composer-tiptap ol {
-  margin: 0.65rem 0;
+  margin: 0.75rem 0;
 }
 
 :is(.chat-markdown, .composer-tiptap) h1,
@@ -2923,5 +2936,19 @@ code {
 }
 :is(button, a, [role="button"]):is(:hover, :focus-visible, [data-popup-open]) [data-provider-logo],
 [data-slot$="-popup"] [data-provider-logo] {
+  filter: none;
+}
+
+/* No one-word last lines in message text. */
+.chat-markdown p,
+.chat-markdown li {
+  text-wrap: pretty;
+}
+
+/* Project tiles stay tellable apart but quiet until their row is hovered. */
+[data-app-sidebar] [data-slot="project-monogram"] {
+  filter: saturate(0.55);
+}
+[data-app-sidebar] [data-sidebar-row]:is(:hover, :focus-within) [data-slot="project-monogram"] {
   filter: none;
 }

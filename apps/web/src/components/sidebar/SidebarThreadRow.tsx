@@ -2146,7 +2146,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       showSnoozeButton && "group-any-hover/sidebar-row:static",
                       controlsTakeRoom,
                       showSnoozeButton && "has-[:focus-visible]:static",
-                      snoozeMenuOpen && "pointer-events-auto static opacity-100",
+                      snoozeMenuOpen && "pointer-events-auto opacity-100",
                     )}
                   >
                     {showSnoozeButton ? (
@@ -2254,6 +2254,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               className={cn(
                 "flex min-w-0 flex-1 items-center gap-1.5 overflow-x-clip",
                 LINE_BADGE_ROOM_CLASS_NAME,
+                // The controls sit over the end of the title, which fades under them, so titles use
+                // the full row at rest and never rewrap on hover.
+                hasStatusSlotControls &&
+                  "group-has-[:focus-visible]/sidebar-row:mask-row-controls group-any-hover/sidebar-row:mask-row-controls",
               )}
             >
               {draftIndicator}
@@ -2269,7 +2273,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             ) : (
               <span
                 className={cn(
-                  "group/sidebar-status-slot relative ml-auto flex h-5 min-w-12 shrink-0 items-stretch justify-end text-xs",
+                  "group/sidebar-status-slot relative ml-auto flex h-5 min-w-4 shrink-0 items-stretch justify-end text-xs",
                   props.sweepAction !== null && "hidden",
                   jumpHintLabel && JUMP_HINT_SLOT_CLASS_NAME,
                 )}
@@ -2299,7 +2303,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     className={cn(
                       // Mouse clicks leave Settle focused; focus-within would pin controls over
                       // the status label after the pointer leaves. Use focus-visible instead.
-                      "pointer-events-none absolute inset-y-0 right-0 flex items-stretch opacity-0 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:static has-[:focus-visible]:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:static group-any-hover/sidebar-row:opacity-100",
+                      "pointer-events-none absolute inset-y-0 right-0 flex items-stretch opacity-0 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
                       snoozeMenuOpen && "pointer-events-auto static opacity-100",
                     )}
                   >

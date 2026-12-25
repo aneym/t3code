@@ -670,6 +670,7 @@ type MessagesTimelineRowContent =
       createdAt: string;
       runId: RunId;
       label: string;
+      restingLabel?: string;
       expanded: boolean;
     }
   | {
@@ -858,6 +859,8 @@ interface TurnFold {
   /** Every entry in the segment, including the cards a fold never hides. */
   entryIds: ReadonlySet<string>;
   label: string;
+  /** The label without its duration, shown until the row is hovered. */
+  restingLabel: string;
 }
 
 interface SupersededAttemptFold {
@@ -1586,6 +1589,9 @@ function deriveTurnFolds(input: {
       hiddenEntryIds: segmentHiddenIds(firstSegment),
       entryIds: new Set(firstSegment.map((entry) => entry.id)),
       label,
+      restingLabel: isStoppedTurn
+        ? resolve(msg("You stopped this response"))
+        : resolve(msg("Worked")),
     });
     for (const [index, { startIndex, steer }] of group.steerSegments.entries()) {
       const entries = group.entries.slice(startIndex, group.steerSegments[index + 1]?.startIndex);
@@ -1611,6 +1617,7 @@ function deriveTurnFolds(input: {
           segmentMs !== null
             ? resolve(msg`Continued for ${{ duration: formatDuration(segmentMs, resolve) }}`)
             : resolve(msg("Continued")),
+        restingLabel: resolve(msg("Continued")),
       });
     }
   }
@@ -2407,6 +2414,7 @@ export function deriveMessagesTimelineRows(
             ),
         runId: turnFold.runId,
         label: turnFold.label,
+        restingLabel: turnFold.restingLabel,
         agents: agentsByRun.get(turnFold.runId),
         expanded,
       });

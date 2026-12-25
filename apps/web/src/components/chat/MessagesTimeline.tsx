@@ -2412,7 +2412,25 @@ function TurnFoldTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "turn-
           loading={loading}
           onToggle={toggle}
           agents={row.agents}
-          label={error ? `${row.label} · ${error}` : row.label}
+          label={
+            error ? (
+              `${row.label} · ${error}`
+            ) : row.restingLabel === undefined || row.restingLabel === row.label ? (
+              row.label
+            ) : (
+              <>
+                <span
+                  aria-hidden
+                  className="group-any-hover/timeline-row:hidden group-has-[:focus-visible]/timeline-row:hidden"
+                >
+                  {row.restingLabel}
+                </span>
+                <span className="sr-only group-any-hover/timeline-row:not-sr-only group-has-[:focus-visible]/timeline-row:not-sr-only">
+                  {row.label}
+                </span>
+              </>
+            )
+          }
         />
         <TimelineRowTimestamp
           createdAt={row.createdAt}

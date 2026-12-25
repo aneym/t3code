@@ -16,7 +16,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, Var } from "gt-react";
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDownIcon, WaypointsIcon } from "lucide-react";
 import {
   memo,
   useEffect,
@@ -27,8 +27,6 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { isTrailingDoubleClick } from "../Sidebar.logic";
-import { Badge } from "../ui/badge";
-import { MiddleTruncate } from "../ui/middle-truncate";
 import { toastManager } from "../ui/toast";
 import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
@@ -278,17 +276,8 @@ export const ChatHeader = memo(function ChatHeader({
   };
   const projectLabel = activeProject ? (
     <>
-      <ProjectFavicon
-        project={activeProject}
-        fallbackProjects={iconFallbacks}
-        className="size-3.5"
-      />
-      <MiddleTruncate
-        data-slot="workspace-breadcrumb-text"
-        value={activeProjectName ?? ""}
-        showTitle={false}
-        variant="cap-aligned"
-      />
+      <ProjectFavicon project={activeProject} fallbackProjects={iconFallbacks} className="size-4" />
+      <span className="sr-only">{activeProjectName}</span>
     </>
   ) : null;
   return (
@@ -437,7 +426,7 @@ export const ChatHeader = memo(function ChatHeader({
           )}
           {renamingTitle === null && activeThreadLinkOrigin ? (
             <SharedTooltipTrigger
-              render={<Badge variant="info" size="sm" />}
+              render={<span className="ms-2 inline-flex shrink-0 text-icon-muted max-sm:hidden" />}
               label={
                 <>
                   <T>
@@ -447,9 +436,12 @@ export const ChatHeader = memo(function ChatHeader({
                 </>
               }
             >
-              <T>
-                From <Var>{activeThreadLinkOrigin}</Var>
-              </T>
+              <WaypointsIcon aria-hidden className="size-3.5" />
+              <span className="sr-only">
+                <T>
+                  From <Var>{activeThreadLinkOrigin}</Var>
+                </T>
+              </span>
             </SharedTooltipTrigger>
           ) : null}
         </WorkspaceBreadcrumbItem>
