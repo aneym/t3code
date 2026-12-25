@@ -148,9 +148,13 @@ export const providerOptionDescriptors = (
 ): ReadonlyArray<ProviderOptionDescriptor> =>
   provider?.models.flatMap((model) => model.capabilities?.optionDescriptors ?? []) ?? [];
 
+const RESEARCH_RECHECK =
+  "Before you answer, recheck every count and every claim that says all, every, only, never, always, guaranteed or verified: open the lines that would show an exception, or narrow the claim to what you opened and say what you did not check.";
+
 /** The task as its child receives it, with the role the caller asked for. */
 export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
-  return input.role === undefined || input.role === "general"
-    ? input.task
-    : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
+  if (input.role === undefined || input.role === "general") return input.task;
+  const role = `Act as the ${input.role} sub-agent for this task.`;
+  const intro = input.role === "research" ? `${role} ${RESEARCH_RECHECK}` : role;
+  return `${intro}\n\n${input.task}`;
 }
