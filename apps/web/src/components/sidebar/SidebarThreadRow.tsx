@@ -20,10 +20,7 @@ import {
   hasQueuedTurnStart,
   QUEUED_TURN_START_GRACE_MS,
 } from "@t3tools/client-runtime/state/thread-settled";
-import {
-  resolveSettledThreadTimestamp,
-  resolveThreadActivityTimestamp,
-} from "@t3tools/client-runtime/state/thread-sort";
+import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import { type EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
 import {
   formatWorkingDurationLabel,
@@ -338,7 +335,9 @@ function SidebarThreadTooltip({
   branchMismatch,
   terminalStatus,
   terminalProcessCount,
+  statusDetail,
 }: {
+  statusDetail?: ReactNode;
   thread: SidebarThreadSummary;
   project: ProjectFaviconProject | null;
   projectIconFallbacks: ReadonlyArray<ProjectFaviconProject>;
@@ -381,6 +380,7 @@ function SidebarThreadTooltip({
           ) : null
         }
       >
+        {statusDetail}
         {projectDisplayName ? (
           <div className="flex min-w-0 items-center gap-2">
             {project ? (
@@ -751,7 +751,7 @@ export function resolveThreadStatusPresentation(
               ? gt({ context: "thread status: working on a goal" })`Goal`
               : gt({ context: "thread status" })`Working`,
         icon: "working" as const,
-        className: "text-info-foreground",
+        className: "text-muted-foreground",
       }
     : input.status === "waiting"
       ? {
@@ -769,7 +769,7 @@ export function resolveThreadStatusPresentation(
           ? {
               label: gt({ context: "thread status: needs user input" })`Input`,
               icon: "input" as const,
-              className: "text-indigo-600 dark:text-indigo-300",
+              className: "text-warning-foreground",
             }
           : input.status === "action"
             ? {
@@ -778,13 +778,13 @@ export function resolveThreadStatusPresentation(
                     "thread status: the agent waits until the user does something outside the thread",
                 })`Needs you`,
                 icon: "action" as const,
-                className: "text-indigo-600 dark:text-indigo-300",
+                className: "text-warning-foreground",
               }
             : input.status === "request"
               ? {
                   label: gt({ context: "thread status: guest request" })`Request`,
                   icon: "request" as const,
-                  className: "text-guest-foreground",
+                  className: "text-warning-foreground",
                 }
               : input.status === "limited"
                 ? {
@@ -802,13 +802,13 @@ export function resolveThreadStatusPresentation(
                     ? {
                         label: gt({ context: "thread status: woke from snooze" })`Woke`,
                         icon: "woke" as const,
-                        className: "text-info-foreground",
+                        className: "text-sidebar-foreground",
                       }
                     : input.unread
                       ? {
                           label: gt({ context: "thread status" })`Done`,
                           icon: "done" as const,
-                          className: "text-success-foreground",
+                          className: "text-sidebar-foreground",
                         }
                       : null;
 }
@@ -851,10 +851,27 @@ export function resolveSidebarThreadStatus(
 
 export function ThreadTopStatusLabel(props: {
   topStatus: NonNullable<ReturnType<typeof resolveSidebarThreadStatus>["topStatus"]>;
-  status: ThreadListStatus;
-  thread: Pick<SidebarThreadSummary, "environmentId" | "latestRun" | "runtime">;
 }) {
-  const { topStatus, status, thread } = props;
+  const { topStatus } = props;
+  return (
+    <span className={cn("inline-flex items-center", topStatus.className)}>
+      <TopStatusIcon icon={topStatus.icon} />
+      {/* Not a live region: a collapsed sidebar is inert, so
+          BackgroundThreadAnnouncer and the open thread's
+          timeline speak status changes instead. */}
+      <span className="sr-only">{topStatus.label}</span>
+    </span>
+  );
+}
+
+/** The status in words, with its running time or last activity, for the hover card. */
+function ThreadStatusDetail(props: {
+  topStatus: ReturnType<typeof resolveSidebarThreadStatus>["topStatus"];
+  status: ThreadListStatus;
+  thread: SidebarThreadSummary;
+  snoozedUntil: string | null;
+}) {
+  const { topStatus, status, thread, snoozedUntil } = props;
   const durationStart =
     status === "preparing" || status === "working"
       ? resolveWorkingStartedAt(thread)
@@ -862,18 +879,23 @@ export function ThreadTopStatusLabel(props: {
         ? (thread.latestRun?.completedAt ?? null)
         : null;
   return (
-    <span className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}>
-      <TopStatusIcon icon={topStatus.icon} />
-      {/* Not a live region: a collapsed sidebar is inert, so
-          BackgroundThreadAnnouncer and the open thread's
-          timeline speak status changes instead. */}
-      {topStatus.label}
-      {durationStart !== null ? (
-        <span aria-hidden>
-          <WorkingDuration environmentId={thread.environmentId} startedAt={durationStart} />
-        </span>
-      ) : null}
-    </span>
+    <div className="flex min-w-0 items-center gap-2 text-foreground/75 tabular-nums">
+      {topStatus ? (
+        <TopStatusIcon icon={topStatus.icon} className={cn("size-3", topStatus.className)} />
+      ) : snoozedUntil !== null ? (
+        <AlarmClockIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+      ) : (
+        <ClockIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+      )}
+      {topStatus ? <span>{topStatus.label}</span> : null}
+      {snoozedUntil !== null ? (
+        <SnoozeWakeLabel snoozedUntil={snoozedUntil} />
+      ) : durationStart !== null ? (
+        <WorkingDuration environmentId={thread.environmentId} startedAt={durationStart} />
+      ) : (
+        <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />
+      )}
+    </div>
   );
 }
 
@@ -1161,6 +1183,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const projectIconFallbacks = props.projectIconFallbacks ?? [];
   const detailsTooltip = (
     <SidebarThreadTooltip
+      statusDetail={
+        <ThreadStatusDetail
+          topStatus={topStatus}
+          status={status}
+          thread={thread}
+          snoozedUntil={props.snoozedUntil}
+        />
+      }
       thread={checkoutThread}
       project={props.project}
       projectIconFallbacks={projectIconFallbacks}
@@ -1645,7 +1675,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const statusNode = pendingSync ? (
     <PendingSyncLabel />
   ) : topStatus ? (
-    <ThreadTopStatusLabel topStatus={topStatus} status={status} thread={thread} />
+    <ThreadTopStatusLabel topStatus={topStatus} />
   ) : null;
   const itemNode = (token: SidebarRowToken): ReactNode => {
     switch (token.id) {
@@ -2048,9 +2078,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       <PendingSyncLabel />
                     </span>
                   ) : variantAction === "unsnooze" && props.snoozedUntil !== null ? (
-                    <span className="inline-flex items-center gap-1 text-xs text-info-foreground tabular-nums">
-                      {/* The clock tells a wake time from an age at a glance. */}
-                      <AlarmClockIcon aria-hidden className="size-3" />
+                    <span className="sr-only">
                       <SnoozeWakeLabel snoozedUntil={props.snoozedUntil} />
                     </span>
                   ) : (inFolder || isWokeStatus) && topStatus ? (
@@ -2063,19 +2091,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       )}
                     >
                       <TopStatusIcon icon={topStatus.icon} />
-                      {outline ? null : topStatus.label}
+                      <span className="sr-only">{topStatus.label}</span>
                     </span>
-                  ) : outline ? null : (
-                    <span className="text-xs">
-                      <RelativeTimeLabel
-                        timestamp={
-                          variantAction === "unsettle"
-                            ? resolveSettledThreadTimestamp(thread)
-                            : resolveThreadActivityTimestamp(thread)
-                        }
-                      />
-                    </span>
-                  )}
+                  ) : null}
                 </span>
                 {!hoverControlRenders ? null : variantAction === "unsnooze" ? (
                   <button
@@ -2325,7 +2343,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         }
                       >
                         <CheckIcon className="size-3.5" />
-                        <T>Settle</T>
                       </SharedTooltipTrigger>
                     ) : null}
                   </span>

@@ -1,6 +1,25 @@
-import type { SidebarRowToken } from "@t3tools/client-runtime/thread-row-layout";
+import {
+  resolveSidebarRowLayout,
+  type SidebarRowToken,
+} from "@t3tools/client-runtime/thread-row-layout";
 
 export * from "@t3tools/client-runtime/thread-row-layout";
+
+/** Calm rows are one line: project icon, title, and a status icon. The hover card has the rest. */
+export const CALM_ROW_LAYOUT = resolveSidebarRowLayout({
+  top: ["projectIcon", "title"],
+  hidden: [
+    "projectName",
+    "environment",
+    "branch",
+    "terminals",
+    "subagents",
+    "pullRequest",
+    "issues",
+    "agents",
+    "time",
+  ],
+});
 
 const SHARED_TEXT_CLASS_NAME = "min-w-0 max-w-max basis-0 grow-[100]";
 

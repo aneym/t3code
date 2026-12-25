@@ -8,8 +8,10 @@ export function ComposerContextLabel({
   displayMode = "toolbar",
 }: {
   children: ReactNode;
-  displayMode?: "toolbar" | "panel";
+  /** "toolbar" shows the icon alone and leaves the words to its tooltip; "name" keeps them. */
+  displayMode?: "toolbar" | "name" | "panel";
 }) {
+  if (displayMode === "toolbar") return <span className="sr-only">{children}</span>;
   return (
     <span
       data-composer-label
@@ -25,7 +27,7 @@ export function ComposerContextLabel({
         className={cn(
           "block w-full min-w-0 truncate",
           THREAD_DETAILS_PANEL_LABEL_CLASS,
-          displayMode === "toolbar" &&
+          displayMode === "name" &&
             "max-w-[240px] transition-opacity duration-180 ease-drawer group-data-[compact]/composer-context:opacity-0 motion-reduce:transition-none",
         )}
       >

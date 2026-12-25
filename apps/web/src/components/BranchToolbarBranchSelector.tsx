@@ -1014,7 +1014,7 @@ export function BranchToolbarBranchSelector({
                 displayMode === "panel" && THREAD_DETAILS_PANEL_ICON_CLASS,
               )}
             />
-            <ComposerContextLabel displayMode={displayMode}>
+            <ComposerContextLabel displayMode={displayMode === "panel" ? "panel" : "name"}>
               <MiddleTruncate
                 value={triggerLabel}
                 variant="cap-aligned"
