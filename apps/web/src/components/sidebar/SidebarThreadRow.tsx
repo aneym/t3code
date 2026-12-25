@@ -71,6 +71,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type SVGProps,
 } from "react";
 import { msg, T, useGT, useMessages, Var, plural, part, n } from "gt-react";
 
@@ -98,7 +99,6 @@ import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import {
   AlarmClockFilledIcon,
   CircleAlertFilledIcon,
-  CircleCheckFilledIcon,
   CircleHelpFilledIcon,
   ShieldAlertFilledIcon,
   UserAlertFilledIcon,
@@ -707,6 +707,14 @@ const dropVerbBadge: Record<SidebarDropVerb, ReactNode> = {
   ),
 };
 
+function DoneDotIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg viewBox="0 0 14 14" {...props}>
+      <circle cx="7" cy="7" r="3" fill="currentColor" />
+    </svg>
+  );
+}
+
 const TOP_STATUS_ICONS = {
   connection: UnplugIcon,
   working: CircleDashedIcon,
@@ -716,7 +724,7 @@ const TOP_STATUS_ICONS = {
   request: UserFilledIcon,
   approval: ShieldAlertFilledIcon,
   failed: CircleAlertFilledIcon,
-  done: CircleCheckFilledIcon,
+  done: DoneDotIcon,
   woke: AlarmClockFilledIcon,
 } as const;
 
