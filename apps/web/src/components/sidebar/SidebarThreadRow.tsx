@@ -2262,12 +2262,22 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             >
               {draftIndicator}
               {renderLine("top", topTokens.slice(0, leadingTopTokens))}
-              {/* Left of the status slot, the pin would slide when hover swaps the
-                  label for the wider row controls. */}
-              {pinIndicator}
               {hostPressureIcon}
               {renderLine("top", topTokens.slice(leadingTopTokens))}
             </div>
+            {/* Beside the status, so pinned and unpinned titles share one left edge. The hover
+                controls cover it; the row menu still unpins. */}
+            {pinIndicator ? (
+              <span
+                className={cn(
+                  "flex shrink-0 items-center",
+                  hasStatusSlotControls &&
+                    "group-has-[:focus-visible]/sidebar-row:opacity-0 group-any-hover/sidebar-row:pointer-events-none group-any-hover/sidebar-row:opacity-0",
+                )}
+              >
+                {pinIndicator}
+              </span>
+            ) : null}
             {sortable?.isDragging ? (
               dragDestination
             ) : (

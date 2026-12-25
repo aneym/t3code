@@ -142,7 +142,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --workspace-controls-right: calc(env(safe-area-inset-right) + 0.75rem);
   --workspace-native-controls-inset: 0px;
   --workspace-titlebar-scroll-fade-height: 1.5rem;
-  --chat-content-max-width: 46rem;
+  --chat-content-max-width: 42rem;
   --html-preview-max-width: var(--chat-content-max-width);
   --thread-details-panel-width: 17.5rem;
   /* The prompt on phones: iOS zooms into any input under 16px on focus. */
@@ -2945,9 +2945,9 @@ code {
   text-wrap: pretty;
 }
 
-/* Project tiles stay tellable apart but quiet until their row is hovered. */
+/* Project tiles are gray at rest, so status is the only color in the list; hover shows theirs. */
 [data-app-sidebar] [data-slot="project-monogram"] {
-  filter: saturate(0.55);
+  filter: grayscale(1);
 }
 [data-app-sidebar] [data-sidebar-row]:is(:hover, :focus-within) [data-slot="project-monogram"] {
   filter: none;
