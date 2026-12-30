@@ -1255,7 +1255,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : allThreads.filter((thread) => !excludedEnvironmentIds.has(thread.environmentId));
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
   const [showAgentThreads, setShowAgentThreads] = useState(false);
-  const filteredThreads = sidebarThreads(threads, showAgentThreads || isSearchingThreads);
+  const routeRowThreadKey =
+    routeThreadRef === null
+      ? null
+      : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
+  const filteredThreads = sidebarThreads(
+    threads,
+    showAgentThreads || isSearchingThreads,
+    routeRowThreadKey,
+  );
   const listedThreads =
     promotingDraftThreadKeys.length === 0
       ? filteredThreads
@@ -1264,10 +1272,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ? asLaunchingThread(thread)
             : thread,
         );
-  const routeRowThreadKey =
-    routeThreadRef === null
-      ? null
-      : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
   const routeKeyInPlace = routeDraftThread?.promotedTo != null;

@@ -31,6 +31,7 @@ export const THREAD_LIST_SETTLED_PAGE_COUNT = 25;
 export function sidebarThreads(
   threads: readonly EnvironmentThreadShell[],
   showAll: boolean,
+  openKey: string | null = null,
 ): readonly EnvironmentThreadShell[] {
   if (showAll) return threads;
   return threads.filter(
@@ -38,6 +39,8 @@ export function sidebarThreads(
       thread.source?.createdBy !== "agent" ||
       thread.latestUserAuthoredMessageAt !== null ||
       thread.pinnedAt != null ||
+      (openKey !== null &&
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) === openKey) ||
       thread.hasPendingApprovals ||
       thread.hasPendingUserInput ||
       thread.pendingSubagentRequest != null ||

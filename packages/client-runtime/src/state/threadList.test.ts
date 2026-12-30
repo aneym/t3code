@@ -1,6 +1,7 @@
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
 import { partitionThreadList, sidebarThreads } from "./threadList.ts";
 
@@ -37,6 +38,9 @@ it("keeps personal threads, pins and requests visible while hiding agent message
     shell("legacy", null),
   ];
   const all = [worker, { ...worker, latestUserMessageAt: null }, ...visible];
+  const remote = { ...worker, environmentId: EnvironmentId.make("env-b") };
+  const openKey = scopedThreadKey(scopeThreadRef(remote.environmentId, remote.id));
+  expect(sidebarThreads([worker, remote], false, openKey)).toEqual([remote]);
   expect(sidebarThreads(all, false)).toEqual(visible);
   expect(sidebarThreads(all, true)).toBe(all);
 });

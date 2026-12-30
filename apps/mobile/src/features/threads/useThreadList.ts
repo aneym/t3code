@@ -197,7 +197,10 @@ export function useThreadList(input: {
   const { workingShelfEnabled, projectFolders = null } = input;
   const [showAgentThreads, setShowAgentThreads] = useState(false);
   const showAll = showAgentThreads || input.searchQuery.trim().length > 0;
-  const threads = useMemo(() => sidebarThreads(input.threads, showAll), [input.threads, showAll]);
+  const threads = useMemo(
+    () => sidebarThreads(input.threads, showAll, input.selectedThreadKey),
+    [input.threads, showAll, input.selectedThreadKey],
+  );
   const activeReorderDisabled = workingShelfEnabled || projectFolders !== null;
   const layoutTime = useMemo(
     () => threadListLayoutTime({ threads, now: input.now, searchQuery: input.searchQuery }),
