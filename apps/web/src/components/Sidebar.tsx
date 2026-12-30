@@ -1255,6 +1255,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : allThreads.filter((thread) => !excludedEnvironmentIds.has(thread.environmentId));
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
   const [showAgentThreads, setShowAgentThreads] = useState(false);
+  const [firstOpen] = useState(() => new Date().toISOString());
+  const [failuresSince, saveFailuresSince] = useLocalStorage(
+    "t3code.sidebar.workerFailuresSince",
+    "",
+    Schema.String,
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Persist the first sidebar visit in local storage so reloads retain unseen failures.
+  useEffect(() => {
+    if (!failuresSince) saveFailuresSince(firstOpen);
+  }, [failuresSince, firstOpen, saveFailuresSince]);
   const routeRowThreadKey =
     routeThreadRef === null
       ? null
@@ -1263,6 +1273,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     threads,
     showAgentThreads || isSearchingThreads,
     routeRowThreadKey,
+    failuresSince || firstOpen,
   );
   const listedThreads =
     promotingDraftThreadKeys.length === 0

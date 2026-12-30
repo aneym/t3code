@@ -323,6 +323,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     setSettledVisibleCount((count) => count + THREAD_LIST_SETTLED_PAGE_COUNT);
   const {
     loaded: shelfPreferencesLoaded,
+    failuresSince,
     settledShelfExpanded,
     snoozedShelfExpanded,
     workingShelfEnabled,
@@ -379,6 +380,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     showAgentThreads,
     setShowAgentThreads,
   } = useThreadList({
+    failuresSince,
     threads: launchingThreads,
     pendingTasks,
     environmentId: options.selectedEnvironmentId,

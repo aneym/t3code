@@ -2,7 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { toggleThreadGroupCollapse } from "@t3tools/client-runtime/state/thread-groups";
 import type { ThreadListGroupHeading } from "@t3tools/client-runtime/state/thread-list";
 import { AsyncResult } from "effect/reactivity";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -11,6 +11,16 @@ export function useThreadListShelfPreferences() {
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomCommand(saveMobilePreferences);
   const loaded = AsyncResult.isSuccess(preferencesResult);
+  const [firstOpen] = useState(() => new Date().toISOString());
+  const failuresSince = loaded ? preferencesResult.value.workerFailuresSince : undefined;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Persist the first sidebar visit in device preferences so restarts retain unseen failures.
+  useEffect(() => {
+    if (loaded && !failuresSince) {
+      void savePreferences({
+        transform: (current) => ({ workerFailuresSince: current.workerFailuresSince ?? firstOpen }),
+      });
+    }
+  }, [loaded, failuresSince, firstOpen, savePreferences]);
   const snoozedShelfExpanded =
     loaded && preferencesResult.value.threadListSnoozedShelfExpanded === true;
   const settledShelfExpanded =
@@ -80,6 +90,7 @@ export function useThreadListShelfPreferences() {
 
   return {
     loaded,
+    failuresSince: failuresSince ?? firstOpen,
     settledShelfExpanded,
     snoozedShelfExpanded,
     workingShelfEnabled,

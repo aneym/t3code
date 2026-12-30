@@ -16,7 +16,7 @@ import {
   type ThreadSearchShell,
 } from "./threadSearch.ts";
 import { adjacentGroupMembers, placePinnedGroups } from "./threadGroups.ts";
-import { effectiveSnoozed } from "./threadSettled.ts";
+import { effectiveSnoozed, hasUnseenRunFailure } from "./threadSettled.ts";
 import { isShownUnderParent, movedThreadCopyKeys } from "./threadShell.ts";
 import {
   sortActiveThreadsByOrderKey,
@@ -32,6 +32,7 @@ export function sidebarThreads(
   threads: readonly EnvironmentThreadShell[],
   showAll: boolean,
   openKey: string | null = null,
+  failuresSince?: string,
 ): readonly EnvironmentThreadShell[] {
   if (showAll) return threads;
   return threads.filter(
@@ -41,6 +42,7 @@ export function sidebarThreads(
       thread.pinnedAt != null ||
       (openKey !== null &&
         scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) === openKey) ||
+      (thread.settledOverride !== "settled" && hasUnseenRunFailure(thread, failuresSince)) ||
       thread.hasPendingApprovals ||
       thread.hasPendingUserInput ||
       thread.pendingSubagentRequest != null ||

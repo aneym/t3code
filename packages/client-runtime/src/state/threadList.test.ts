@@ -1,4 +1,4 @@
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
@@ -27,6 +27,32 @@ it("keeps personal threads, pins and requests visible while hiding agent message
     latestUserMessageAt: now,
     latestUserAuthoredMessageAt: null,
   };
+  const failed = {
+    ...worker,
+    latestRun: {
+      runId: RunId.make("failure"),
+      status: "failed" as const,
+      requestedAt: null,
+      startedAt: null,
+      completedAt: now,
+      assistantMessageId: null,
+    },
+  };
+  const installed = "2026-04-10T11:00:00.000Z";
+  expect(
+    sidebarThreads(
+      [
+        failed,
+        { ...failed, lastVisitedAt: now },
+        { ...failed, settledOverride: "settled" },
+        { ...failed, latestRun: { ...failed.latestRun, completedAt: installed } },
+        { ...failed, latestRun: { ...failed.latestRun, status: "running" } },
+      ],
+      false,
+      null,
+      installed,
+    ),
+  ).toEqual([failed]);
   const visible = [
     { ...worker, source: { ...worker.source, createdBy: "user" as const } },
     { ...worker, latestUserAuthoredMessageAt: now },

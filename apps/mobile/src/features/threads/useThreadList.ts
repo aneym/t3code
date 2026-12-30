@@ -190,6 +190,7 @@ export function useThreadList(input: {
   readonly projectFolders?: ThreadListProjectFolders | null;
   readonly snoozedShelfExpanded: boolean;
   readonly settledShelfExpanded: boolean;
+  readonly failuresSince?: string;
   readonly selectedThreadKey: string | null;
 }) {
   // Rows hold resolved text, so two builds of an unchanged row compare equal; a language switch rebuilds them.
@@ -198,8 +199,8 @@ export function useThreadList(input: {
   const [showAgentThreads, setShowAgentThreads] = useState(false);
   const showAll = showAgentThreads || input.searchQuery.trim().length > 0;
   const threads = useMemo(
-    () => sidebarThreads(input.threads, showAll, input.selectedThreadKey),
-    [input.threads, showAll, input.selectedThreadKey],
+    () => sidebarThreads(input.threads, showAll, input.selectedThreadKey, input.failuresSince),
+    [input.threads, showAll, input.selectedThreadKey, input.failuresSince],
   );
   const activeReorderDisabled = workingShelfEnabled || projectFolders !== null;
   const layoutTime = useMemo(

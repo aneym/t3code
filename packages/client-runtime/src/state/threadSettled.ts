@@ -530,11 +530,13 @@ export function hasUnseenRunFailure(
   thread: Pick<EnvironmentThreadShell, "latestRun"> & {
     readonly lastVisitedAt?: string | null | undefined;
   },
+  failuresSince?: string,
 ): boolean {
   const run = thread.latestRun;
   if (run?.status !== "failed") return false;
-  if (!thread.lastVisitedAt) return true;
   const failedAtMs = Date.parse(run.completedAt ?? run.startedAt ?? run.requestedAt ?? "");
+  if (failuresSince && failedAtMs <= Date.parse(failuresSince)) return false;
+  if (!thread.lastVisitedAt) return true;
   const lastVisitedAtMs = Date.parse(thread.lastVisitedAt);
   if (Number.isNaN(failedAtMs) || Number.isNaN(lastVisitedAtMs)) return true;
   return failedAtMs > lastVisitedAtMs;

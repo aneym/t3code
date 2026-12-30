@@ -478,6 +478,7 @@ export function HomeScreen(props: HomeScreenProps) {
     setSettledVisibleCount((count) => count + THREAD_LIST_SETTLED_PAGE_COUNT);
   const {
     loaded: shelfPreferencesLoaded,
+    failuresSince,
     settledShelfExpanded,
     snoozedShelfExpanded,
     workingShelfEnabled,
@@ -535,6 +536,7 @@ export function HomeScreen(props: HomeScreenProps) {
     showAgentThreads,
     setShowAgentThreads,
   } = useThreadList({
+    failuresSince,
     threads: props.threads,
     pendingTasks: props.pendingTasks,
     environmentId: props.selectedEnvironmentId,
