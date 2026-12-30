@@ -2,12 +2,14 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  AGENT_OOM_SCORE_ADJ,
   type AgentControlGroups,
   type AgentProcess,
   AgentScope,
   agentScopeCommand,
   type AgentScopeShape,
   type AgentSystemdScope,
+  SHARED_AGENT_OOM_SCORE_ADJ,
 } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
@@ -101,6 +103,9 @@ const STOPPING_POLL_ATTEMPTS = 20;
 const CLEAR_FAILED_INTERVAL = "1 second";
 const CLEAR_FAILED_ATTEMPTS = 120;
 const MAX_TRACKED_THREADS = 500;
+const RANK_INTERVAL = "1 second";
+/** A shared process that has not started by then never will. */
+const RANK_START_CHECKS = 60;
 
 const unitName = (name: string, suffix: string) =>
   `t3code-${name}-${NodeCrypto.randomUUID().slice(0, 8)}.${suffix}`;
@@ -526,6 +531,47 @@ export const make = Effect.gen(function* () {
     } satisfies AgentControlGroups;
   });
 
+  /**
+   * Commands inherit the low OOM score of the shared process that starts them, so they are
+   * raised here: running out of memory then costs a command, not every thread's agent.
+   */
+  const rankCommands = Effect.fnUntraced(function* (unit: string, args: ReadonlyArray<string>) {
+    const readProc = (pid: string, file: string) =>
+      fileSystem.readFileString(`/proc/${pid}/${file}`).pipe(Effect.orElseSucceed(() => ""));
+    const serverArgs = `\0${args.join("\0")}\0`;
+    let ranked = new Set<string>();
+    let started = false;
+    let slice: string | undefined;
+    for (let checks = 0; started || checks < RANK_START_CHECKS; checks++) {
+      yield* Effect.sleep(RANK_INTERVAL);
+      slice ??= (yield* controlGroups)?.slice;
+      if (slice === undefined) continue;
+      const listed = yield* readCgroupFile(path.join(slice, ownedSlice, unit), "cgroup.procs");
+      const pids = new Set(listed.split("\n").filter((pid) => pid.length > 0));
+      if (pids.size === 0 && started) return;
+      started ||= pids.size > 0;
+      const next = new Set<string>();
+      for (const pid of pids) {
+        if (!ranked.has(pid)) {
+          const parent = /\) \S (\d+)/.exec(yield* readProc(pid, "stat"))?.[1] ?? "";
+          // The server, or the real one behind an npm launcher. A child that has not called exec
+          // yet looks the same and may share the server's memory, and with it the score.
+          const isServer =
+            (yield* readProc(pid, "cmdline")).endsWith(serverArgs) &&
+            (!pids.has(parent) || (yield* readProc(parent, "cmdline")).endsWith(serverArgs));
+          if (isServer) continue;
+          if (Number(yield* readProc(pid, "oom_score_adj")) < AGENT_OOM_SCORE_ADJ) {
+            yield* fileSystem
+              .writeFileString(`/proc/${pid}/oom_score_adj`, String(AGENT_OOM_SCORE_ADJ))
+              .pipe(Effect.ignore);
+          }
+        }
+        next.add(pid);
+      }
+      ranked = next;
+    }
+  });
+
   const clear: AgentScopeShape["clear"] = Effect.fn("agentScope.clear")(function* (threadId) {
     if (!scopeByThread.has(threadId)) return;
     const scope = yield* systemd;
@@ -559,6 +605,7 @@ export const make = Effect.gen(function* () {
         runtimeDir: scope.runtimeDir,
         slice: survivesRestart === true ? AGENT_SLICE : ownedSlice,
         unit,
+        ...(continuing ? { oomScoreAdj: SHARED_AGENT_OOM_SCORE_ADJ } : {}),
         // Without an owning thread nothing reads the result, so let systemd
         // unload the unit even when it fails.
         options: [
@@ -569,6 +616,7 @@ export const make = Effect.gen(function* () {
           ...(owned ? [] : ["--collect"]),
         ],
       };
+      if (continuing) yield* rankCommands(unit, args).pipe(Effect.forkIn(layerScope));
       return {
         ...agentScopeCommand({ command: anchor(resolved), args, scope: systemdScope, shell }),
         unit,

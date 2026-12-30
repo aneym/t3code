@@ -1,16 +1,20 @@
 // oxlint-disable effecttsgo/node-builtin-import -- fake systemd binaries live in a temp dir.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeReadline from "node:readline";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
-import { AgentScope } from "@t3tools/shared/AgentScope";
+import { AGENT_OOM_SCORE_ADJ, AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import { makeCodexAppServerSpawnCommand } from "../orchestration-v2/Adapters/CodexAdapter.ts";
@@ -36,6 +40,7 @@ const withFakeSystemd = <A, E>(
     readonly stateDir: string;
     readonly cgroupRoot: string;
     readonly memory: { total: number; swapKb: number };
+    readonly firstRanked: Deferred.Deferred<string>;
   }) => Effect.Effect<A, E>,
   // A user manager older than systemd 253 rejects OOMPolicy on scopes.
   {
@@ -57,6 +62,7 @@ const withFakeSystemd = <A, E>(
     const units = new Map<string, FakeUnit>();
     const calls: Array<ReadonlyArray<string>> = [];
     const failingVerbs = new Set<string>();
+    const firstRanked = yield* Deferred.make<string>();
     const memory = { total: 16 * GiB, swapKb: 2 * 1024 ** 2 };
     const output = (stdout: string, code = 0): ProcessRunner.ProcessRunOutput => ({
       stdout,
@@ -111,10 +117,25 @@ const withFakeSystemd = <A, E>(
         readDirectory: (path, options) =>
           fileSystem.readDirectory(path.replace("/sys/fs/cgroup", cgroupRoot), options),
         writeFileString: (path, data, options) =>
-          fileSystem.writeFileString(path.replace("/sys/fs/cgroup", cgroupRoot), data, options),
+          fileSystem
+            .writeFileString(path.replace("/sys/fs/cgroup", cgroupRoot), data, options)
+            .pipe(
+              Effect.tap(() =>
+                path.endsWith("/oom_score_adj") ? Deferred.succeed(firstRanked, path) : Effect.void,
+              ),
+            ),
       }),
     );
-    return yield* body({ scope, units, calls, failingVerbs, stateDir, cgroupRoot, memory }).pipe(
+    return yield* body({
+      scope,
+      units,
+      calls,
+      failingVerbs,
+      stateDir,
+      cgroupRoot,
+      memory,
+      firstRanked,
+    }).pipe(
       Effect.ensuring(Effect.sync(() => NodeFS.rmSync(bin, { recursive: true, force: true }))),
     );
   }).pipe(
@@ -263,6 +284,60 @@ describe("AgentScope service", () => {
             expect(calls.filter(([, verb]) => verb === "kill")).toEqual([]);
           }),
         { oomPolicy },
+      ),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "ranks what a shared agent starts to die before the agent",
+    () =>
+      withFakeSystemd(({ scope, units, stateDir, cgroupRoot, firstRanked }) =>
+        Effect.gen(function* () {
+          // The child prints its PID, then waits.
+          const args = [
+            "-c",
+            "{ echo 0 >/proc/self/oom_score_adj; } 2>/dev/null; sh -c 'echo $$; exec tail -f /dev/null' & wait",
+            "app-server",
+          ];
+          const launch = yield* scope.wrap({ command: "agent", args, name: "codex", shared: true });
+          const agent = yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              NodeChildProcess.spawn("/bin/sh", args, { stdio: ["ignore", "pipe", "inherit"] }),
+            ),
+            (process) => Effect.sync(() => process.kill("SIGKILL")),
+          );
+          const lines = NodeReadline.createInterface({ input: agent.stdout });
+          const child = yield* Effect.acquireRelease(
+            Effect.promise(
+              () =>
+                new Promise<number>((resolve) =>
+                  lines.once("line", (line) => resolve(Number(line))),
+                ),
+            ),
+            (pid) => Effect.sync(() => process.kill(pid, "SIGKILL")),
+          );
+          const score = (pid: number | undefined) =>
+            NodeFS.readFileSync(`/proc/${pid}/oom_score_adj`, "utf8").trim();
+          const agentScore = score(agent.pid);
+
+          units.set("app-t3code-agents.slice", {
+            activeState: "active",
+            result: "success",
+            controlGroup: "/agents",
+          });
+          const group = NodePath.join(
+            cgroupRoot,
+            "agents",
+            ownedAgentSlice(stateDir),
+            unitOf(launch),
+          );
+          NodeFS.mkdirSync(group, { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(group, "cgroup.procs"), `${agent.pid}\n${child}\n`);
+          yield* TestClock.adjust("1 second");
+
+          expect(yield* Deferred.await(firstRanked)).toBe(`/proc/${child}/oom_score_adj`);
+          expect(score(child)).toBe(String(AGENT_OOM_SCORE_ADJ));
+          expect(score(agent.pid)).toBe(agentScore);
+        }).pipe(Effect.scoped),
       ),
   );
 

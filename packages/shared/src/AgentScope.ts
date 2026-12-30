@@ -119,18 +119,23 @@ export const AgentScopeThreadId = Context.Reference<string | undefined>(
 // job using most of memory dies before an agent does.
 export const AGENT_OOM_SCORE_ADJ = 300;
 
-export const RAISE_OOM_SCORE_LINE = `{ echo ${AGENT_OOM_SCORE_ADJ} >/proc/self/oom_score_adj; } 2>/dev/null`;
+// A process that serves many threads must outlive the commands it starts. The kernel refuses a
+// value below the one the user manager started T3 with; the process then keeps T3's own.
+export const SHARED_AGENT_OOM_SCORE_ADJ = 0;
+
+const oomScoreLine = (score: number) => `{ echo ${score} >/proc/self/oom_score_adj; } 2>/dev/null`;
+
+export const RAISE_OOM_SCORE_LINE = oomScoreLine(AGENT_OOM_SCORE_ADJ);
 
 const LAUNCH_SCRIPT = [RAISE_OOM_SCORE_LINE, 'exec "$@"'].join("\n");
 
 // systemd-run needs XDG_RUNTIME_DIR to reach this user's manager.
-const SCOPED_LAUNCH_SCRIPT = [
-  RAISE_OOM_SCORE_LINE,
+const SCOPED_LAUNCH_LINES = [
   ': "${XDG_RUNTIME_DIR:=$1}"',
   "export XDG_RUNTIME_DIR",
   "shift",
   'exec "$@"',
-].join("\n");
+];
 
 export interface AgentSystemdScope {
   readonly systemdRun: string;
@@ -138,6 +143,8 @@ export interface AgentSystemdScope {
   readonly unit: string;
   readonly runtimeDir: string;
   readonly options: ReadonlyArray<string>;
+  /** Defaults to the score of an agent that may die for the others. */
+  readonly oomScoreAdj?: number | undefined;
 }
 
 const DEFAULT_SHELL = "/bin/sh";
@@ -167,7 +174,7 @@ export function agentScopeCommand(input: {
     command: shell,
     args: [
       "-c",
-      SCOPED_LAUNCH_SCRIPT,
+      [oomScoreLine(scope.oomScoreAdj ?? AGENT_OOM_SCORE_ADJ), ...SCOPED_LAUNCH_LINES].join("\n"),
       "t3-agent",
       scope.runtimeDir,
       scope.systemdRun,
