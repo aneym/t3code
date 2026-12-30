@@ -179,7 +179,14 @@ it("hides and restores an environment's threads and drafts from the project pick
     { environmentId: remote.environmentId, label: "Studio" },
   ]);
   vi.mocked(useProjects).mockReturnValue([local, remote]);
+  const worker = threadShell(remote.id, 2);
   vi.mocked(useQuietThreadShells).mockReturnValue([
+    {
+      ...worker,
+      environmentId: remote.environmentId,
+      source: { ...worker.source, createdBy: "agent" },
+      latestUserAuthoredMessageAt: null,
+    },
     threadShell(local.id, 0),
     { ...threadShell(remote.id, 1), environmentId: remote.environmentId },
   ]);
@@ -199,6 +206,12 @@ it("hides and restores an environment's threads and drafts from the project pick
   );
   const draft = screen.getByTestId("sidebar-draft-row");
   const remoteThread = screen.getByText("Thread 1").first();
+  const workerRow = screen.getByText("Thread 2").first();
+  await expect.element(workerRow).not.toBeInTheDocument();
+  await screen.getByRole("button", { name: "Show all threads", exact: true }).click();
+  await expect.element(workerRow).toBeInTheDocument();
+  await screen.getByRole("button", { name: "Hide agent threads", exact: true }).click();
+  await expect.element(workerRow).not.toBeInTheDocument();
   await expect.element(draft).toBeInTheDocument();
   await expect.element(remoteThread).toBeInTheDocument();
   await screen.getByRole("combobox", { name: "Projects", exact: true }).click();

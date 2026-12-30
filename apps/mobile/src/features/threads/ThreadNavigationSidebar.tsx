@@ -89,6 +89,7 @@ import {
   ThreadListPendingRow,
   ThreadListRow,
   ThreadListSettledShelfHeader,
+  AgentThreadToggle,
   ThreadListShowMoreRow,
   ThreadListSnoozedShelfHeader,
   ThreadListWorkingShelfHeader,
@@ -375,6 +376,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     contentOnlyThreadKeys,
     olderSettledShelf,
     olderSettledFailed,
+    showAgentThreads,
+    setShowAgentThreads,
   } = useThreadList({
     threads: launchingThreads,
     pendingTasks,
@@ -757,40 +760,45 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     }
   };
   const header = (
-    <WorkspaceListHeader
-      accessibilityLabel={gt`${{ appName: "T3 Code" }}, Threads`}
-      onOpenEnvironments={props.onOpenEnvironmentSettings}
-      onOpenSettings={props.onOpenSettings}
-      search={{
-        value: props.searchQuery,
-        onChangeText: props.onSearchQueryChange,
-        onActiveChange: setSearchActive,
-        placeholder: gt({ context: "search field placeholder" })`Search`,
-        accessibilityLabel: gt`Search threads`,
-      }}
-      filter={{
-        customized: options.selectedEnvironmentId !== null || selectedProjectKey !== null,
-        items: buildHomeListFilterMenuItems(
-          {
-            environments,
-            projects: projectFilterOptions,
-            selectedEnvironmentId: options.selectedEnvironmentId,
-            selectedProjectKey,
-            onEnvironmentChange: setSelectedEnvironmentId,
-            onProjectChange: setSelectedProjectKey,
-            ...(visibleThreads.length > 0 && !selectionMode
-              ? { onSelectThreads: () => startSelection() }
-              : {}),
-          },
-          messages,
-        ),
-      }}
-      sidebar={{
-        width: props.width,
-        visible: props.visible,
-        onRequestVisibility: props.onRequestVisibility,
-      }}
-    />
+    <>
+      <WorkspaceListHeader
+        accessibilityLabel={gt`${{ appName: "T3 Code" }}, Threads`}
+        onOpenEnvironments={props.onOpenEnvironmentSettings}
+        onOpenSettings={props.onOpenSettings}
+        search={{
+          value: props.searchQuery,
+          onChangeText: props.onSearchQueryChange,
+          onActiveChange: setSearchActive,
+          placeholder: gt({ context: "search field placeholder" })`Search`,
+          accessibilityLabel: gt`Search threads`,
+        }}
+        filter={{
+          customized: options.selectedEnvironmentId !== null || selectedProjectKey !== null,
+          items: buildHomeListFilterMenuItems(
+            {
+              environments,
+              projects: projectFilterOptions,
+              selectedEnvironmentId: options.selectedEnvironmentId,
+              selectedProjectKey,
+              onEnvironmentChange: setSelectedEnvironmentId,
+              onProjectChange: setSelectedProjectKey,
+              ...(visibleThreads.length > 0 && !selectionMode
+                ? { onSelectThreads: () => startSelection() }
+                : {}),
+            },
+            messages,
+          ),
+        }}
+        sidebar={{
+          width: props.width,
+          visible: props.visible,
+          onRequestVisibility: props.onRequestVisibility,
+        }}
+      />
+      {!searching && !selectionMode ? (
+        <AgentThreadToggle show={showAgentThreads} onChange={setShowAgentThreads} sidebar />
+      ) : null}
+    </>
   );
   const showAddEnvironment =
     !catalogState.isLoadingConnections &&

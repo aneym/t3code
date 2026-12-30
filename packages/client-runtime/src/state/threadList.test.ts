@@ -2,7 +2,7 @@ import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentThreadShell } from "./models.ts";
-import { partitionThreadList } from "./threadList.ts";
+import { partitionThreadList, sidebarThreads } from "./threadList.ts";
 
 function shell(id: string, snoozedUntil: string | null): EnvironmentThreadShell {
   const thread: Partial<EnvironmentThreadShell> = {
@@ -17,6 +17,29 @@ function shell(id: string, snoozedUntil: string | null): EnvironmentThreadShell 
   };
   return thread as EnvironmentThreadShell;
 }
+
+it("keeps personal threads, pins and requests visible while hiding agent messages", () => {
+  const now = "2026-04-10T12:00:00.000Z";
+  const worker = {
+    ...shell("worker", null),
+    source: { createdBy: "agent" } as EnvironmentThreadShell["source"],
+    latestUserMessageAt: now,
+    latestUserAuthoredMessageAt: null,
+  };
+  const visible = [
+    { ...worker, source: { ...worker.source, createdBy: "user" as const } },
+    { ...worker, latestUserAuthoredMessageAt: now },
+    { ...worker, pinnedAt: now },
+    { ...worker, hasPendingUserInput: true },
+    { ...worker, hasPendingApprovals: true },
+    { ...worker, pendingGuestMessageCount: 1 },
+    { ...worker, interactionMode: "plan" as const, hasActionableProposedPlan: true },
+    shell("legacy", null),
+  ];
+  const all = [worker, { ...worker, latestUserMessageAt: null }, ...visible];
+  expect(sidebarThreads(all, false)).toEqual(visible);
+  expect(sidebarThreads(all, true)).toBe(all);
+});
 
 describe("partitionThreadList", () => {
   it("orders snoozed threads by wake time, missing or invalid wakes first, ties in input order", () => {

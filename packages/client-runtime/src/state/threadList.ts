@@ -28,6 +28,24 @@ import {
 export const THREAD_LIST_SETTLED_INITIAL_COUNT = 10;
 export const THREAD_LIST_SETTLED_PAGE_COUNT = 25;
 
+export function sidebarThreads(
+  threads: readonly EnvironmentThreadShell[],
+  showAll: boolean,
+): readonly EnvironmentThreadShell[] {
+  if (showAll) return threads;
+  return threads.filter(
+    (thread) =>
+      thread.source?.createdBy !== "agent" ||
+      thread.latestUserAuthoredMessageAt !== null ||
+      thread.pinnedAt != null ||
+      thread.hasPendingApprovals ||
+      thread.hasPendingUserInput ||
+      thread.pendingSubagentRequest != null ||
+      (thread.pendingGuestMessageCount ?? 0) > 0 ||
+      (thread.interactionMode === "plan" && thread.hasActionableProposedPlan),
+  );
+}
+
 export type ThreadListSection = "pinned" | "active" | "working" | "snoozed" | "settled";
 
 export type VisibleThreadListThread = Pick<

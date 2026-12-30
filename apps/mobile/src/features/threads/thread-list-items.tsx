@@ -989,6 +989,35 @@ export function renderThreadListProjectFolderRow(input: {
   );
 }
 
+export function AgentThreadToggle({
+  show,
+  onChange,
+  sidebar,
+}: {
+  show: boolean;
+  onChange: (value: boolean) => void;
+  sidebar: boolean;
+}) {
+  const gt = useGT();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected: show }}
+      onPress={() => onChange(!show)}
+      className="min-h-11 justify-center px-4"
+    >
+      <Text
+        className={cn(
+          "text-sm",
+          sidebar ? "text-drawer-foreground-muted" : "text-foreground-muted",
+        )}
+      >
+        {show ? gt`Hide agent threads` : gt`Show all threads`}
+      </Text>
+    </Pressable>
+  );
+}
+
 export const ThreadListShowMoreRow = memo(function ThreadListShowMoreRow(props: {
   readonly pane?: "screen" | "sidebar";
   readonly hiddenCount: number;

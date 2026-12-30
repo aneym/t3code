@@ -90,6 +90,7 @@ import {
   ThreadListPendingRow,
   ThreadListRow,
   ThreadListSettledShelfHeader,
+  AgentThreadToggle,
   ThreadListShowMoreRow,
   ThreadListSnoozedShelfHeader,
   ThreadListWorkingShelfHeader,
@@ -531,6 +532,8 @@ export function HomeScreen(props: HomeScreenProps) {
     contentOnlyThreadKeys,
     olderSettledShelf,
     olderSettledFailed,
+    showAgentThreads,
+    setShowAgentThreads,
   } = useThreadList({
     threads: props.threads,
     pendingTasks: props.pendingTasks,
@@ -997,9 +1000,18 @@ export function HomeScreen(props: HomeScreenProps) {
 
   const topSpacer = Platform.OS === "ios" ? undefined : <HomeTopContentSpacer />;
 
+  const agentToggle =
+    !hasSearchQuery && !selectionMode ? (
+      <AgentThreadToggle
+        show={showAgentThreads}
+        onChange={setShowAgentThreads}
+        sidebar={sidebarSurface}
+      />
+    ) : null;
   const listHeader = (
     <>
       {topSpacer}
+      {agentToggle}
       {Platform.OS === "ios" && workspace ? (
         <ThreadListFilters
           gutter={sidebarSurface ? 8 : 0}
@@ -1078,6 +1090,7 @@ export function HomeScreen(props: HomeScreenProps) {
               className="flex-1 items-center justify-center px-4"
               style={{ paddingBottom: insets.bottom }}
             >
+              {agentToggle}
               {listEmpty}
             </View>
             {recentSearchesOverlay}

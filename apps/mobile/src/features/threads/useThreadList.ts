@@ -10,6 +10,7 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import {
   resolveOlderSettledScopes,
+  sidebarThreads,
   type ThreadListProjectFolders,
 } from "@t3tools/client-runtime/state/thread-list";
 import type { EnvironmentId } from "@t3tools/contracts";
@@ -193,7 +194,10 @@ export function useThreadList(input: {
 }) {
   // Rows hold resolved text, so two builds of an unchanged row compare equal; a language switch rebuilds them.
   const messages = useMessages();
-  const { threads, workingShelfEnabled, projectFolders = null } = input;
+  const { workingShelfEnabled, projectFolders = null } = input;
+  const [showAgentThreads, setShowAgentThreads] = useState(false);
+  const showAll = showAgentThreads || input.searchQuery.trim().length > 0;
+  const threads = useMemo(() => sidebarThreads(input.threads, showAll), [input.threads, showAll]);
   const activeReorderDisabled = workingShelfEnabled || projectFolders !== null;
   const layoutTime = useMemo(
     () => threadListLayoutTime({ threads, now: input.now, searchQuery: input.searchQuery }),
@@ -427,7 +431,15 @@ export function useThreadList(input: {
     input.shelfPreferencesLoaded,
     messages,
   ]);
-  return { layout, items, contentOnlyThreadKeys, olderSettledShelf, olderSettledFailed };
+  return {
+    layout,
+    items,
+    contentOnlyThreadKeys,
+    olderSettledShelf,
+    olderSettledFailed,
+    showAgentThreads,
+    setShowAgentThreads,
+  };
 }
 
 const EMPTY_PROJECT_SCOPES: ReadonlyMap<string, HomeProjectScope> = new Map();

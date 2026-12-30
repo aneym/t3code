@@ -1,5 +1,5 @@
 import { useGT } from "gt-react";
-import { SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
+import { BotIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
 import {
   type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -15,6 +15,8 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { textDirection } from "~/textDirection";
 
 export interface SidebarThreadHeaderProps {
+  showAgentThreads: boolean;
+  onToggleAgentThreads: () => void;
   hasProjects: boolean;
   projectScope: ReactNode;
   onNewThread: (event: ReactMouseEvent) => void;
@@ -34,6 +36,8 @@ export interface SidebarThreadHeaderProps {
 }
 
 export function SidebarThreadHeader({
+  showAgentThreads,
+  onToggleAgentThreads,
   hasProjects,
   projectScope,
   onNewThread,
@@ -103,6 +107,16 @@ export function SidebarThreadHeader({
         ) : null}
       </div>
       <div className="flex shrink-0 items-center">
+        {!isSearching ? (
+          <SidebarHeaderIconButton
+            label={showAgentThreads ? gt`Hide agent threads` : gt`Show all threads`}
+            aria-pressed={showAgentThreads}
+            isActive={showAgentThreads}
+            onClick={onToggleAgentThreads}
+          >
+            <BotIcon />
+          </SidebarHeaderIconButton>
+        ) : null}
         {hasProjects ? projectScope : null}
         <SidebarHeaderIconButton
           label={gt`New thread`}
@@ -143,7 +157,7 @@ export function SidebarHeaderIconButton({
   children?: ReactNode;
 } & Omit<
   ComponentProps<typeof SidebarMenuButton>,
-  "children" | "className" | "tooltip" | "isActive" | "aria-label"
+  "children" | "className" | "tooltip" | "aria-label"
 >) {
   return (
     <SharedTooltipTrigger

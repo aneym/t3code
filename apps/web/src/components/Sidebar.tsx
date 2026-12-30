@@ -41,6 +41,7 @@ import {
 import {
   deriveThreadListShelves,
   partitionThreadList,
+  sidebarThreads,
   PROJECT_FOLDER_PREVIEW_COUNT,
   resolveOlderSettledScopes,
   searchThreadList,
@@ -1253,10 +1254,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       ? allThreads
       : allThreads.filter((thread) => !excludedEnvironmentIds.has(thread.environmentId));
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
+  const [showAgentThreads, setShowAgentThreads] = useState(false);
+  const filteredThreads = sidebarThreads(threads, showAgentThreads || isSearchingThreads);
   const listedThreads =
     promotingDraftThreadKeys.length === 0
-      ? threads
-      : threads.map((thread) =>
+      ? filteredThreads
+      : filteredThreads.map((thread) =>
           promotingDraftThreadKeys.includes(threadShellKey(thread))
             ? asLaunchingThread(thread)
             : thread,
@@ -3808,6 +3811,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               }}
             >
               <SidebarThreadHeader
+                showAgentThreads={showAgentThreads}
+                onToggleAgentThreads={() => setShowAgentThreads((show) => !show)}
                 hasProjects={projects.length > 0 || excludedIds.length > 0}
                 projectScope={
                   <SidebarProjectScopeMenu
