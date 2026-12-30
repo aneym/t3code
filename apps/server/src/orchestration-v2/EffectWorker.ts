@@ -24,6 +24,7 @@ import {
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import { DelegateLaunches, type LaunchSlot } from "./DelegateLaunches.ts";
+import * as CodexStartGate from "./CodexStartGate.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -854,6 +855,9 @@ export const layerWithOptions = (
       const executor = yield* OrchestrationEffectExecutorV2;
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
       const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
+      const startGate = Option.getOrUndefined(
+        yield* Effect.serviceOption(CodexStartGate.CodexStartGate),
+      );
       const wasCancelled = (effectId: string) =>
         outbox.get(effectId).pipe(
           Effect.map(
@@ -949,7 +953,13 @@ export const layerWithOptions = (
       // The worker probes for work repeatedly, including when the outbox is empty.
       const runOnce = Effect.fnUntraced(
         function* ({ launchSlot, ...filter }: ClaimFilter = {}) {
-          const claimExit = yield* Effect.exit(outbox.claimNext({ workerId, ...filter }));
+          const claimExit = yield* Effect.exit(
+            startGate === undefined || (filter.lane !== undefined && filter.lane !== "turns")
+              ? outbox.claimNext({ workerId, ...filter })
+              : startGate.claim((heldInstances) =>
+                  outbox.claimNext({ workerId, ...filter, heldInstances }),
+                ),
+          );
           yield* increment(orchestrationEffectClaimsTotal, {
             result: Exit.isFailure(claimExit)
               ? "error"
@@ -989,19 +999,24 @@ export const layerWithOptions = (
           }).pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (cancelledBeforeExecution) return true;
 
+          const gatedSlot = launchSlot &&
+            startGate && {
+              ...launchSlot,
+              park: <A, E>(wait: Effect.Effect<A, E>) => startGate.park(effect.id, wait),
+            };
           const slot =
-            launchSlot &&
+            gatedSlot &&
             effect.request.type === "provider-turn.start" &&
             effect.attemptCount === 1 &&
             effect.commandId === `command:restart-resend:${effect.request.runId}`
               ? {
-                  ...launchSlot,
+                  ...gatedSlot,
                   setResendWaiting: (waiting: boolean) =>
                     retryWhileLocked(
                       outbox.setResendWaiting({ effectId: effect.id, workerId, waiting }),
                     ),
                 }
-              : launchSlot;
+              : (gatedSlot ?? launchSlot);
           const execution = executor
             .execute(effect, {
               willRetry: effect.attemptCount < maxAttempts,
@@ -1010,6 +1025,7 @@ export const layerWithOptions = (
             .pipe(boundExecution(effect), Effect.as("executed" as const));
           const exit = yield* Effect.exit(Effect.raceFirst(execution, cancellation)).pipe(
             Effect.ensuring(outbox.clearCancellation(effect.id)),
+            Effect.ensuring(startGate?.finished(effect.id) ?? Effect.void),
           );
           if (Exit.isSuccess(exit) && exit.value === "cancelled") {
             return true;
@@ -1095,7 +1111,12 @@ export const layerWithOptions = (
         // Idle workers poll this; a span per poll would bury useful traces.
         nextClaimableAt: Effect.fnUntraced(
           function* (input) {
-            return yield* outbox.nextClaimableAt(input);
+            // The gate wakes the starts it holds; an overdue one here would make the lane spin.
+            const heldInstances =
+              startGate === undefined || input?.lane !== "turns"
+                ? undefined
+                : yield* startGate.instances;
+            return yield* outbox.nextClaimableAt({ ...input, heldInstances });
           },
           Effect.mapError(
             (cause) =>
@@ -1148,6 +1169,8 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
     Effect.gen(function* () {
       const worker = yield* OrchestrationEffectWorkerV2;
       const launches = Option.getOrUndefined(yield* Effect.serviceOption(DelegateLaunches));
+      const startGate = yield* Effect.serviceOption(CodexStartGate.CodexStartGate);
+      if (Option.isSome(startGate)) yield* Effect.forkScoped(startGate.value.run);
       const scope = yield* Effect.scope;
       const requestedLivenessPollIntervalMs =
         options.livenessPollIntervalMs ?? DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS;

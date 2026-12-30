@@ -443,8 +443,11 @@ export const make = Effect.gen(function* () {
           .map((message) => message.id),
       );
       // A saved user message the provider never accepted stays available through the held queue.
-      const retryableRuns = unstartedRuns.filter((run) =>
-        retryableMessageIds.has(run.userMessageId),
+      // One the server itself was holding back goes back to waiting, since nobody chose to stop it.
+      const heldBack = (run: OrchestrationV2ThreadProjection["runs"][number]) =>
+        continueAfterRestart && run.startWait !== undefined;
+      const retryableRuns = unstartedRuns.filter(
+        (run) => retryableMessageIds.has(run.userMessageId) && !heldBack(run),
       );
       // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead.
       const unattendedRuns = continueAfterRestart
@@ -452,10 +455,12 @@ export const make = Effect.gen(function* () {
             queuedMessages.some(
               (message) =>
                 message.id === run.userMessageId &&
-                !retryableMessageIds.has(message.id) &&
+                (heldBack(run) || !retryableMessageIds.has(message.id)) &&
                 message.notification === undefined &&
                 message.delegatedCompletion === undefined &&
-                (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
+                (heldBack(run) ||
+                  message.scheduledTaskId !== undefined ||
+                  message.creationSource === "mcp"),
             ),
           )
         : [];
@@ -501,6 +506,8 @@ export const make = Effect.gen(function* () {
           commandId: resendCommandId,
           threadId: projection.thread.id,
           request: { type: "provider-turn.start", runId: run.id },
+          // Several threads resend at once; the oldest message still goes first.
+          availableAt: run.requestedAt,
         });
       }
       for (const run of resentRuns) {

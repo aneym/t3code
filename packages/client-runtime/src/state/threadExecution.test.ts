@@ -389,6 +389,13 @@ describe("thread execution presentation", () => {
       deriveThreadActivityRun(projection, [{ instanceId, driver, displayName: undefined }])
         ?.providerStartingLabel,
     ).toBe("Starting ACP Registry");
+    const held = (retries: number) =>
+      deriveThreadActivityRun(
+        { ...projection, runs: [{ ...startingRun, startWait: { retries } }] },
+        [{ instanceId, driver, displayName: "Codex" }],
+      )?.providerStartingLabel;
+    expect(held(0)).toBe("Waiting to start: Codex is busy on this machine");
+    expect(held(1)).toBe("Codex did not respond. Trying again soon");
   });
 });
 

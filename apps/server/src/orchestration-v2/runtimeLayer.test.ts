@@ -4273,6 +4273,88 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("keeps messages the start limit held back waiting, in order, across a restart", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      // Ids that sort against the order of arrival.
+      const threadIds = ["held-start-b", "held-start-a"].map((id) => ThreadId.make(id));
+      for (const threadId of threadIds) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: "Held start",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:message`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:message`),
+          text: "Start when there is room",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:wait`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: yield* DateTime.now,
+              payload: { ...run, startWait: { retries: 0 } },
+            },
+          ],
+        });
+        yield* TestClock.adjust("1 second");
+      }
+      yield* recovery.recover;
+
+      const waiting: Array<{ readonly threadId: ThreadId; readonly availableAt: string }> = [];
+      for (const threadId of threadIds) {
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        assert.deepEqual(
+          [run.status, run.queueHeld ?? false, run.startWait],
+          ["starting", false, { retries: 0 }],
+        );
+        const starts = yield* outbox.listByCommandId(
+          CommandId.make(`command:restart-resend:${run.id}`),
+        );
+        assert.deepEqual(
+          starts.map((start) => start.status),
+          ["pending"],
+        );
+        waiting.push(...starts);
+      }
+      assert.isBelow(
+        Date.parse(waiting[0]!.availableAt),
+        Date.parse(waiting[1]!.availableAt),
+        "the first message still starts first",
+      );
+      for (const threadId of threadIds)
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "fixture complete",
+        });
+    }),
+  );
+
   it.effect.each(["startup"] as const)(
     "sends a delegated task's prompt again after a %s cut it before the provider accepted it",
     (trigger) =>

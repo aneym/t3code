@@ -143,6 +143,7 @@ function transition(
 export interface LaunchSlot {
   readonly release: Effect.Effect<unknown>;
   readonly capacity: number;
+  readonly park?: <A, E>(wait: Effect.Effect<A, E>) => Effect.Effect<A, E>;
   readonly setResendWaiting?: (waiting: boolean) => Effect.Effect<void, EffectOutboxError>;
 }
 
@@ -808,7 +809,8 @@ const make = Effect.gen(function* () {
           if (slot.setResendWaiting) yield* slot.setResendWaiting(true);
           yield* slot.release;
           yield* signal;
-          yield* Deferred.await(job.ready);
+          const ready = Deferred.await(job.ready);
+          yield* slot.park?.(ready) ?? ready;
           if (slot.setResendWaiting) yield* slot.setResendWaiting(false);
         });
         yield* wait;

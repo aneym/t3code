@@ -56,6 +56,18 @@ T3 Code can also run its own Codex runtime on a ChatGPT account connection. Open
 - **Usage limits**: Limit stops display the exhausted window, reset time, and (on workspace plans) whether credits or spend limits need adjustment.
 - **Feedback to OpenAI**: Send `/feedback <description>` in an existing Codex thread to upload conversation and Codex logs to OpenAI.
 
+## Many threads at once
+
+All Codex threads on a machine share one Codex process. When many start together, T3 Code starts them a few at a time; the rest show **Waiting to start** and go in order, also after a server restart. Running turns and messages sent into them never wait.
+
+By default 4 turns start at once and 30 can be active. Where agents have a memory limit, new turns also wait while Codex is close to it. To change the numbers, set them in the server's `userdata/settings.json`; they apply without a restart:
+
+```json
+{ "codexStartLimits": { "startsAtOnce": 4, "activeTurns": 30 } }
+```
+
+If the Codex process stops before it received a message, T3 Code tries again by itself, up to five times over about eight minutes.
+
 ## OpenAI Chrome extension
 
 Using your signed-in Chrome profile via [OpenAI's Chrome extension](https://learn.chatgpt.com/docs/chrome-extension) requires a browser connection for the Codex thread. For remote environments, forward the remote page's port or use a reachable URL—T3 Code's built-in preview browser uses its own separate session.

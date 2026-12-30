@@ -29,6 +29,7 @@ import {
 import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -668,6 +669,9 @@ export class RunExecutionStartError extends Schema.TaggedError<RunExecutionStart
   }
 }
 
+const isTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
+const isLostBeforePrompt = (error: unknown) =>
+  isTurnStartError(error) && error.refusedBeforePrompt === true && error.runtimeLost === true;
 const isProviderEventStreamError = Schema.is(ProviderAdapter.ProviderAdapterEventStreamError);
 
 export class RunExecutionIngestError extends Schema.TaggedError<RunExecutionIngestError>()(
@@ -752,6 +756,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
     OrchestrationV2ProviderThread | undefined,
     ProviderAdapter.ProviderAdapterError
   >;
+  /** Queues the start again after its provider process was lost before the prompt; false gives up. */
+  readonly requeueUnsentStart?: () => Effect.Effect<boolean>;
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
@@ -1416,6 +1422,8 @@ export const layer: Layer.Layer<
         );
         const rootTerminalSeen = yield* Ref.make(false);
         const rootRunFinalized = yield* Ref.make(false);
+        // Whether the start handed the run back to the queue, once the provider took or lost it.
+        const startRequeued = yield* Deferred.make<boolean>();
         const providerThreadOwnerLost = yield* Ref.make(false);
         const pendingBackgroundProviderTurns = new Set<ProviderTurnId>();
         const activeChildProviderTurns = yield* Ref.make<ReadonlySet<ProviderTurnId>>(new Set());
@@ -2447,6 +2455,17 @@ export const layer: Layer.Layer<
                     isRunExecutionIngestError(squashed) &&
                     isProviderEventStreamError(squashed.cause) &&
                     squashed.cause.raisedByT3 !== true;
+                  // The start still owns a run whose prompt it has not sent.
+                  if (
+                    runtimeLost &&
+                    routing.rootProviderTurnId === null &&
+                    input.requeueUnsentStart !== undefined &&
+                    (yield* Deferred.await(startRequeued).pipe(
+                      Effect.timeoutOption("30 seconds"),
+                      Effect.map(Option.getOrElse(() => false)),
+                    ))
+                  )
+                    return;
                   if (yield* Ref.get(rootRunFinalized)) {
                     if (runtimeLost) yield* endWorkLostAfterRootRun(completedAt);
                     return;
@@ -2714,6 +2733,15 @@ export const layer: Layer.Layer<
                   );
         yield* Effect.andThen(shouldStart, startTurn).pipe(
           Effect.tap(() => launches.accepted(input.attempt.id)),
+          Effect.catchIf(isLostBeforePrompt, (error) =>
+            (input.requeueUnsentStart?.() ?? Effect.succeed(false)).pipe(
+              Effect.flatMap((requeued) => (requeued ? Effect.succeed(true) : Effect.fail(error))),
+              Effect.tap(() => launches.finish(input.attempt.id, false)),
+              Effect.tap(() => Deferred.succeed(startRequeued, true)),
+              Effect.tap(() => Fiber.interrupt(providerEventFiber)),
+            ),
+          ),
+          Effect.ensuring(Deferred.succeed(startRequeued, false)),
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
           Effect.tap(() =>

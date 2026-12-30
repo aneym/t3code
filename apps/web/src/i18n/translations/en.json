@@ -3483,6 +3483,8 @@
   "9fe662d0d3580421": ["Loading ", ["provider"], " rules and skills"],
   "40672ba298cf084b": ["Resuming ", ["provider"], " session"],
   "8d197b81c6f5e184": ["Connecting to ", ["provider"]],
+  "53acaf54bd001de4": ["Waiting to start: ", ["provider"], " is busy on this machine"],
+  "4eaea48aa13b04f3": [["provider"], " did not respond. Trying again soon"],
   "050c92d7ab3abe95": ["Starting ", ["provider"]],
   "f000b56920d8deae": "Starting",
   "552052a11ae4c14c": "Idle",
