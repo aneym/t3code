@@ -598,6 +598,8 @@ export const make = Effect.gen(function* () {
       // Clear the launch thread's previous scope instead.
       const continuing = shared === true && scope.supportsOomPolicy;
       const owned = threadId !== undefined && !continuing;
+      // One that outlives this server would go on starting commands with nobody to raise them.
+      const ranked = continuing && survivesRestart !== true;
       if (threadId !== undefined)
         yield* track(scope.systemctl, threadId, owned ? unit : undefined, shared === true);
       const systemdScope: AgentSystemdScope = {
@@ -605,7 +607,7 @@ export const make = Effect.gen(function* () {
         runtimeDir: scope.runtimeDir,
         slice: survivesRestart === true ? AGENT_SLICE : ownedSlice,
         unit,
-        ...(continuing ? { oomScoreAdj: SHARED_AGENT_OOM_SCORE_ADJ } : {}),
+        ...(ranked ? { oomScoreAdj: SHARED_AGENT_OOM_SCORE_ADJ } : {}),
         // Without an owning thread nothing reads the result, so let systemd
         // unload the unit even when it fails.
         options: [
@@ -616,7 +618,7 @@ export const make = Effect.gen(function* () {
           ...(owned ? [] : ["--collect"]),
         ],
       };
-      if (continuing) yield* rankCommands(unit, args).pipe(Effect.forkIn(layerScope));
+      if (ranked) yield* rankCommands(unit, args).pipe(Effect.forkIn(layerScope));
       return {
         ...agentScopeCommand({ command: anchor(resolved), args, scope: systemdScope, shell }),
         unit,

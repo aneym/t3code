@@ -301,20 +301,19 @@ describe("AgentScope service", () => {
           const launch = yield* scope.wrap({ command: "agent", args, name: "codex", shared: true });
           const agent = yield* Effect.acquireRelease(
             Effect.sync(() =>
-              NodeChildProcess.spawn("/bin/sh", args, { stdio: ["ignore", "pipe", "inherit"] }),
+              NodeChildProcess.spawn("/bin/sh", args, {
+                stdio: ["ignore", "pipe", "inherit"],
+                detached: true,
+              }),
             ),
-            (process) => Effect.sync(() => process.kill("SIGKILL")),
+            // Its process group, which holds the child too.
+            ({ pid }) => Effect.sync(() => pid !== undefined && process.kill(-pid, "SIGKILL")),
           );
           const lines = NodeReadline.createInterface({ input: agent.stdout });
-          const child = yield* Effect.acquireRelease(
-            Effect.promise(
-              () =>
-                new Promise<number>((resolve) =>
-                  lines.once("line", (line) => resolve(Number(line))),
-                ),
-            ),
-            (pid) => Effect.sync(() => process.kill(pid, "SIGKILL")),
-          );
+          const child = yield* Effect.promise(
+            () =>
+              new Promise<number>((resolve) => lines.once("line", (line) => resolve(Number(line)))),
+          ).pipe(Effect.timeout("10 seconds"), TestClock.withLive);
           const score = (pid: number | undefined) =>
             NodeFS.readFileSync(`/proc/${pid}/oom_score_adj`, "utf8").trim();
           const agentScore = score(agent.pid);
@@ -334,11 +333,28 @@ describe("AgentScope service", () => {
           NodeFS.writeFileSync(NodePath.join(group, "cgroup.procs"), `${agent.pid}\n${child}\n`);
           yield* TestClock.adjust("1 second");
 
-          expect(yield* Deferred.await(firstRanked)).toBe(`/proc/${child}/oom_score_adj`);
+          const ranked = yield* Deferred.await(firstRanked).pipe(
+            Effect.timeout("10 seconds"),
+            TestClock.withLive,
+          );
+          expect(ranked).toBe(`/proc/${child}/oom_score_adj`);
           expect(score(child)).toBe(String(AGENT_OOM_SCORE_ADJ));
           expect(score(agent.pid)).toBe(agentScore);
         }).pipe(Effect.scoped),
       ),
+  );
+
+  it.effect("keeps the usual score for a shared agent that outlives the server", () =>
+    withFakeSystemd(({ scope }) =>
+      Effect.gen(function* () {
+        const input = { command: "agent", args: ["serve"], name: "t", shared: true };
+        const script = (launch: { readonly args: ReadonlyArray<string> }) => launch.args[1];
+        expect(script(yield* scope.wrap(input))).toContain("echo 0 >/proc/self/oom_score_adj");
+        expect(script(yield* scope.wrap({ ...input, survivesRestart: true }))).toContain(
+          `echo ${AGENT_OOM_SCORE_ADJ} >/proc/self/oom_score_adj`,
+        );
+      }),
+    ),
   );
 
   it.effect("follows a live memory or swap change at the next launch", () =>
