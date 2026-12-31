@@ -10,12 +10,16 @@ import {
   RunAttemptId,
   RunId,
   type OrchestrationV2Run,
+  NodeId,
   ThreadId,
+  EventId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import { AgentMemoryReader, type AgentMemory } from "../process/agentMemory.ts";
@@ -26,12 +30,15 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
   makeMessage,
   makePersistenceLayers,
+  makeProviderThread,
   makeRun,
   makeThread,
   messageUpdatedEvent,
+  providerThreadUpdatedEvent,
   runEvent,
   TEST_PROVIDER_INSTANCE_ID,
   threadCreatedEvent,
@@ -40,18 +47,24 @@ import {
 const claude = ProviderInstanceId.make("claudeAgent");
 const threadIdOf = (name: string) => ThreadId.make(`thread:${name}`);
 const runIdOf = (name: string) => RunId.make(`run:${name}`);
+const sessionIdOf = (name: string) => ProviderSessionId.make(`session:${name}`);
+
+const nameOf = (effect: { readonly threadId: ThreadId }) => effect.threadId.slice("thread:".length);
 
 /** A server whose agents take every turn at once and work until the test ends them. */
-const makeServer = Effect.fnUntraced(function* (limits: {
-  readonly startsAtOnce: number;
-  readonly activeTurns: number;
-}) {
+const makeServer = Effect.fnUntraced(function* (
+  limits: { readonly startsAtOnce: number; readonly activeTurns: number },
+  options: { readonly manual?: boolean } = {},
+) {
   const sink = yield* EventSink.EventSinkV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const memory: { reading: AgentMemory | undefined } = { reading: undefined };
   const executed: Array<string> = [];
   const holds = new Map<string, Deferred.Deferred<void>>();
+  const endedSessions = new Set<string>();
+  /** What happens to a start between its claim and its run. */
+  const beforeRun = new Map<string, "cancel" | "interrupt">();
   let events = 0;
   let mostStarting = 0;
   let startingNow = 0;
@@ -78,6 +91,7 @@ const makeServer = Effect.fnUntraced(function* (limits: {
     const threadId = threadIdOf(name);
     const status = options.status ?? "starting";
     const messageId = MessageId.make(`message:${name}`);
+    const providerThreadId = ProviderThreadId.make(`provider-thread:${name}`);
     yield* sink.writeWithEffects({
       events: [
         threadCreatedEvent(
@@ -101,11 +115,18 @@ const makeServer = Effect.fnUntraced(function* (limits: {
             }),
           }),
         ),
+        providerThreadUpdatedEvent(
+          `provider-thread:${name}`,
+          makeProviderThread(threadId, providerThreadId, now, {
+            providerSessionId: sessionIdOf(name),
+          }),
+        ),
         runEvent(
           `run:${name}`,
           "run.created",
           makeRun(threadId, runIdOf(name), now, {
             status,
+            providerThreadId,
             userMessageId: messageId,
             activeAttemptId: RunAttemptId.make(`attempt:${name}`),
             providerInstanceId: options.instanceId ?? TEST_PROVIDER_INSTANCE_ID,
@@ -133,6 +154,9 @@ const makeServer = Effect.fnUntraced(function* (limits: {
       Layer.mergeAll(
         NodeServices.layer,
         ServerSettings.layerTest({ codexStartLimits: limits }),
+        Layer.succeed(ProviderSessionManager.ProviderSessionManagerV2, {
+          isLive: (id: ProviderSessionId) => Effect.sync(() => !endedSessions.has(id)),
+        } as never),
         Layer.succeed(AgentMemoryReader, () => Effect.sync(() => memory.reading)),
         Layer.effect(
           ProviderInstanceRegistry.ProviderInstanceRegistry,
@@ -150,6 +174,26 @@ const makeServer = Effect.fnUntraced(function* (limits: {
       ),
     ),
   );
+  const layerOutbox = Layer.succeed(EffectOutbox.EffectOutboxV2, {
+    ...outbox,
+    claimNext: (input) =>
+      outbox.claimNext(input).pipe(
+        Effect.tap((claimed) =>
+          Option.isSome(claimed) && beforeRun.get(nameOf(claimed.value)) === "cancel"
+            ? outbox.cancelUnsettled({
+                threadId: claimed.value.threadId,
+                effectTypes: ["provider-turn.start"],
+                reason: "stopped by the test",
+              })
+            : Effect.void,
+        ),
+      ),
+    // The worker reads the effect once more before it runs it.
+    get: (effectId) =>
+      beforeRun.get(effectId.slice("effect:".length)) === "interrupt"
+        ? Effect.interrupt
+        : outbox.get(effectId),
+  });
   const layerWorker = EffectWorker.layerWithOptions({ workerId: "gate" }).pipe(
     Layer.provideMerge(layerGate),
     Layer.provide(
@@ -157,7 +201,7 @@ const makeServer = Effect.fnUntraced(function* (limits: {
         EffectWorker.OrchestrationEffectExecutorV2,
         EffectWorker.OrchestrationEffectExecutorV2.of({
           execute: Effect.fnUntraced(function* (effect, options) {
-            const name = effect.threadId.slice("thread:".length);
+            const name = nameOf(effect);
             executed.push(effect.request.type === "provider-turn.start" ? name : `steer ${name}`);
             if (effect.request.type !== "provider-turn.start") return;
             mostStarting = Math.max(mostStarting, ++startingNow);
@@ -173,11 +217,16 @@ const makeServer = Effect.fnUntraced(function* (limits: {
       ),
     ),
   );
-  yield* EffectWorker.runDaemonWithOptions().pipe(
-    Effect.provide(yield* Layer.build(layerWorker)),
-    Effect.forkScoped,
-  );
+  const worker = yield* Layer.build(layerWorker.pipe(Layer.provide(layerOutbox)));
+  if (!options.manual)
+    yield* EffectWorker.runDaemonWithOptions().pipe(Effect.provide(worker), Effect.forkScoped);
   return {
+    runOnce: EffectWorker.OrchestrationEffectWorkerV2.pipe(
+      Effect.flatMap((service) => service.runOnce({ lane: "turns" })),
+      Effect.provide(worker),
+    ),
+    endedSessions,
+    beforeRun,
     outbox,
     memory,
     executed,
@@ -216,10 +265,12 @@ test(
       assert.deepEqual(server.executed, burst.slice(0, 3));
       assert.deepEqual((yield* server.run("t5")).startWait, { retries: 0 });
       assert.equal((yield* server.run("t5")).status, "starting");
+      assert.isUndefined((yield* server.run("t0")).startWait);
 
       // The first starts settle; the limit on working turns holds the others for good.
       yield* TestClock.adjust("5 minutes");
       assert.deepEqual(server.executed, burst.slice(0, 5));
+      assert.deepEqual((yield* server.run("t4")).startWait, { retries: 0, ended: true });
 
       for (const name of burst) {
         yield* server.end(name);
@@ -284,11 +335,11 @@ test(
       yield* server.outbox.notifyAvailable(["turns"]);
       yield* TestClock.adjust(1);
       assert.deepEqual(server.executed, ["only", "claude", "steer only"]);
-      yield* TestClock.adjust("5 minutes");
+      yield* TestClock.adjust("4 minutes");
       assert.notInclude(server.executed, "next");
 
       server.memory.reading = { used: 0.5, stalled: true };
-      yield* TestClock.adjust("1 minute");
+      yield* TestClock.adjust("30 seconds");
       assert.notInclude(server.executed, "next");
       server.memory.reading = { used: 0.5, stalled: false };
       yield* TestClock.adjust("2 seconds");
@@ -313,6 +364,117 @@ test(
       assert.equal((yield* server.run("limited")).status, "starting", "it queues for a new slot");
       yield* TestClock.adjust("30 seconds");
       assert.equal((yield* server.run("limited")).status, "running");
+    }),
+  ),
+);
+
+test(
+  "memory that stays full lets one start at a time through after a while",
+  isolated(
+    Effect.gen(function* () {
+      const server = yield* makeServer({ startsAtOnce: 4, activeTurns: 30 });
+      server.memory.reading = { used: 0.95, stalled: true };
+      yield* server.add("long", { status: "running" });
+      for (const name of ["a", "b", "c"]) yield* server.add(name);
+      yield* TestClock.adjust("4 minutes");
+      assert.deepEqual(server.executed, []);
+      yield* TestClock.adjust("62 seconds");
+      assert.deepEqual(server.executed, ["a"]);
+      yield* TestClock.adjust("5 seconds");
+      assert.deepEqual(server.executed, ["a"], "the first still settles");
+      yield* TestClock.adjust("8 seconds");
+      assert.deepEqual(server.executed, ["a", "b"]);
+    }),
+  ),
+);
+
+test(
+  "a run left as running takes no room from new starts",
+  isolated(
+    Effect.gen(function* () {
+      const server = yield* makeServer({ startsAtOnce: 4, activeTurns: 1 });
+      const sink = yield* EventSink.EventSinkV2;
+      yield* server.add("session-gone", { status: "running" });
+      server.endedSessions.add(sessionIdOf("session-gone"));
+      yield* server.add("turn-over", { status: "running" });
+      const now = yield* DateTime.now;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("turn-over"),
+            type: "provider-turn.updated",
+            threadId: threadIdOf("turn-over"),
+            occurredAt: now,
+            payload: {
+              id: ProviderTurnId.make("turn-over"),
+              providerThreadId: ProviderThreadId.make("provider-thread:turn-over"),
+              nodeId: NodeId.make("node"),
+              runAttemptId: RunAttemptId.make("attempt:turn-over"),
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "completed",
+              startedAt: now,
+              completedAt: now,
+            },
+          },
+        ],
+      });
+      yield* server.add("new");
+      yield* server.add("next");
+      yield* TestClock.adjust("1 minute");
+      assert.deepEqual(server.executed, ["new"], "a turn that works still takes room");
+    }),
+  ),
+);
+
+it.effect.each(["cancel", "interrupt"] as const)(
+  "a start's slot is free again after a %s between its claim and its run",
+  (reason) =>
+    isolated(
+      Effect.gen(function* () {
+        const server = yield* makeServer({ startsAtOnce: 1, activeTurns: 30 }, { manual: true });
+        server.beforeRun.set("a", reason);
+        yield* server.add("a");
+        yield* Effect.exit(server.runOnce);
+        assert.deepEqual(server.executed, []);
+        yield* server.outbox.cancelUnsettled({
+          threadId: threadIdOf("a"),
+          effectTypes: ["provider-turn.start"],
+          reason: "only its slot matters",
+        });
+        yield* server.add("b");
+        yield* TestClock.adjust("11 seconds");
+        yield* server.runOnce;
+        assert.deepEqual(server.executed, ["b"]);
+      }),
+    ),
+);
+
+test(
+  "counting the active turns reads only the active runs",
+  isolated(
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [query, params] = CodexStartGate.activeTurnsQuery(
+        sql,
+        [TEST_PROVIDER_INSTANCE_ID],
+        [runIdOf("a")],
+      ).compile();
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${query}`,
+        params,
+      );
+      const steps = plan.map((row) => row.detail);
+      for (const table of ["r", "c"])
+        assert.isTrue(
+          steps.some((step) =>
+            step.startsWith(
+              `SEARCH ${table} USING INDEX orchestration_v2_projection_runs_recovery_idx`,
+            ),
+          ),
+          steps.join("\n"),
+        );
+      assert.notMatch(steps.join("\n"), /^SCAN (r|c|t|m|p|s)\b/m);
     }),
   ),
 );

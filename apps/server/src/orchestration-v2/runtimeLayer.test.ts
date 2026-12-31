@@ -4507,6 +4507,96 @@ const layerWorkflowAgentThreads = WorkflowAgentThreads.layer.pipe(
   ),
 );
 
+it.layer(layerSharedApplicationDataPlaneTest)("messages the start limit held back", (it) => {
+  it.effect.each(["archived", "snoozed", "settled", "resent too often"] as const)(
+    "returns a message the start limit held back to the held queue when it is not resent (%s)",
+    (reason) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.make(`held-start-${reason.replaceAll(" ", "-")}`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: "Held start",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:message`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:message`),
+          text: "Do not lose me",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const { runs, thread } = yield* orchestrator.getThreadProjection(threadId);
+        const run = runs[0]!;
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:wait`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...run, startWait: { retries: 0 } },
+            },
+            {
+              id: EventId.make(`${threadId}:thread`),
+              type: "thread.metadata-updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                ...thread,
+                ...(reason === "archived" && { archivedAt: now }),
+                ...(reason === "settled" && { settledOverride: "settled" as const }),
+                ...(reason === "snoozed" && { snoozedUntil: DateTime.add(now, { days: 1 }) }),
+              },
+            },
+          ],
+        });
+        const commandId = CommandId.make(`command:restart-resend:${run.id}`);
+        if (reason === "resent too often") {
+          yield* outbox.enqueue(
+            [1, 2, 3].map((attempt) => ({
+              id: `${threadId}:resend:${attempt}`,
+              commandId,
+              threadId,
+              request: { type: "provider-turn.start" as const, runId: run.id },
+            })),
+          );
+          yield* sql`
+            UPDATE orchestration_v2_effect_outbox SET attempt_count = 1
+            WHERE command_id = ${commandId}
+          `;
+        }
+        yield* recovery.recover;
+
+        const kept = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        assert.deepEqual(
+          [kept.status, kept.queueHeld, kept.startWait],
+          ["queued", true, undefined],
+        );
+      }),
+  );
+});
+
 it.layer(layerSharedApplicationDataPlaneTest)("workflow agent replies", (it) => {
   it.effect("collects a step's reply without reading the rest of its thread", () =>
     Effect.gen(function* () {

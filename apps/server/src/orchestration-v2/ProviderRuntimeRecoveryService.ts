@@ -62,6 +62,12 @@ const isProviderRuntimeRecoveryError = Schema.is(ProviderRuntimeRecoveryError);
 
 const MAX_RESENDS = 3;
 
+/** A run back in the queue waits for its sender, no longer for the provider. */
+const withoutStartWait = ({
+  startWait: _,
+  ...run
+}: OrchestrationV2ThreadProjection["runs"][number]) => run;
+
 export interface ProviderRuntimeRecoverySummary {
   readonly terminalizedRuns: number;
   readonly stoppedSessions: number;
@@ -442,13 +448,9 @@ export const make = Effect.gen(function* () {
           )
           .map((message) => message.id),
       );
-      // A saved user message the provider never accepted stays available through the held queue.
       // One the server itself was holding back goes back to waiting, since nobody chose to stop it.
       const heldBack = (run: OrchestrationV2ThreadProjection["runs"][number]) =>
-        continueAfterRestart && run.startWait !== undefined;
-      const retryableRuns = unstartedRuns.filter(
-        (run) => retryableMessageIds.has(run.userMessageId) && !heldBack(run),
-      );
+        continueAfterRestart && run.startWait !== undefined && run.startWait.ended !== true;
       // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead.
       const unattendedRuns = continueAfterRestart
         ? unstartedRuns.filter((run) =>
@@ -510,6 +512,10 @@ export const make = Effect.gen(function* () {
           availableAt: run.requestedAt,
         });
       }
+      // Any other saved user message the provider never accepted stays available through the held queue.
+      const retryableRuns = unstartedRuns.filter(
+        (run) => retryableMessageIds.has(run.userMessageId) && !resentRuns.includes(run),
+      );
       for (const run of resentRuns) {
         events.push({
           id: yield* allocateEventId(),
@@ -607,7 +613,7 @@ export const make = Effect.gen(function* () {
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
           payload: {
-            ...run,
+            ...withoutStartWait(run),
             status: "queued",
             queueHeld: true,
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),

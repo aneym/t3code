@@ -598,8 +598,8 @@ const MCP_APP_CAPTURE_TIMEOUT = "20 seconds";
 // Session setup and turn start requests answer promptly; silence this long means a wedged app-server.
 const CODEX_APP_SERVER_REQUEST_DEADLINE = "2 minutes";
 // A throttled app-server answers once memory frees up; replacing it ends the work of every thread.
-const CODEX_APP_SERVER_STALL_LIMIT = Duration.minutes(8);
 const CODEX_APP_SERVER_STALL_CHECK = Duration.seconds(30);
+const CODEX_APP_SERVER_STALL_CHECKS = 16;
 
 class CodexAppServerUnresponsiveError extends Schema.TaggedError<CodexAppServerUnresponsiveError>()(
   "CodexAppServerUnresponsiveError",
@@ -2604,12 +2604,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const readMemory = (yield* AgentMemoryReader)("codex").pipe(
             Effect.provideService(AgentScope, agentScope),
           );
-          yield* Effect.gen(function* () {
-            while ((yield* readMemory)?.stalled === true) {
-              // The last pass leaves a recovered app-server time to answer.
+          for (let checks = 0; (yield* readMemory)?.stalled === true; checks++) {
+            if (checks === CODEX_APP_SERVER_STALL_CHECKS) return;
+            yield* Effect.sleep(CODEX_APP_SERVER_STALL_CHECK);
+            // The stall may have ended just now, so a recovered app-server gets time to answer.
+            if ((yield* readMemory)?.stalled !== true)
               yield* Effect.sleep(CODEX_APP_SERVER_STALL_CHECK);
-            }
-          }).pipe(Effect.timeoutOption(CODEX_APP_SERVER_STALL_LIMIT));
+          }
         }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem), Effect.as(undefined));
         // The outcome of an unanswered request is unknown, so it fails rather than retries.
         const withAppServerDeadline =

@@ -1025,7 +1025,6 @@ export const layerWithOptions = (
             .pipe(boundExecution(effect), Effect.as("executed" as const));
           const exit = yield* Effect.exit(Effect.raceFirst(execution, cancellation)).pipe(
             Effect.ensuring(outbox.clearCancellation(effect.id)),
-            Effect.ensuring(startGate?.finished(effect.id) ?? Effect.void),
           );
           if (Exit.isSuccess(exit) && exit.value === "cancelled") {
             return true;
@@ -1101,6 +1100,8 @@ export const layerWithOptions = (
                 ? cause
                 : new OrchestrationEffectWorkerError({ operation: "run", cause }),
             ),
+            // Gives a start's slot in the gate back, however the claim ends.
+            Effect.scoped,
           ),
       );
 

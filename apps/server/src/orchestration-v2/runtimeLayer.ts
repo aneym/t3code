@@ -367,7 +367,14 @@ const layerEffectExecutorProvided = EffectWorker.layerExecutor.pipe(
   ),
 );
 const layerCodexStartGateProvided = CodexStartGate.layer.pipe(
-  Layer.provide(Layer.mergeAll(layerStores, layerEventSink, IdAllocator.layer)),
+  Layer.provide(
+    Layer.mergeAll(
+      layerStores,
+      layerEventSink,
+      IdAllocator.layer,
+      layerProviderSessionManagerProvided,
+    ),
+  ),
 );
 const layerEffectWorkerProvided = EffectWorker.layer.pipe(
   Layer.provide(

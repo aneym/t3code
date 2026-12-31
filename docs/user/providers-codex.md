@@ -60,7 +60,7 @@ T3 Code can also run its own Codex runtime on a ChatGPT account connection. Open
 
 All Codex threads on a machine share one Codex process. When many start together, T3 Code starts them a few at a time; the rest show **Waiting to start** and go in order, also after a server restart. Running turns and messages sent into them never wait.
 
-By default 4 turns start at once and 30 can be active. Where agents have a memory limit, new turns also wait while Codex is close to it. To change the numbers, set them in the server's `userdata/settings.json`; they apply without a restart:
+By default 4 turns start at once and 30 can be active. Where agents have a memory limit, new turns also wait while agents are close to it; after five minutes they go one at a time. To change the numbers, set them in the server's `userdata/settings.json`; they apply without a restart. A value that is not a whole number above zero uses the default:
 
 ```json
 { "codexStartLimits": { "startsAtOnce": 4, "activeTurns": 30 } }

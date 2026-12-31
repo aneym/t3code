@@ -1,6 +1,7 @@
-import type { ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import type { ProviderInstanceId, ProviderSessionId, RunId, ThreadId } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -10,6 +11,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -19,9 +21,12 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
 /** Starts wait from here on, which leaves room for what the running turns still launch. */
 const MEMORY_FULL = 0.8;
+/** Memory can stay full for as long as one long turn runs; from then on one start at a time goes. */
+const MEMORY_HOLD_LIMIT = Duration.minutes(5);
 /** A start keeps its slot this long after Codex took the turn, while its helpers load. */
 const SETTLE = Duration.seconds(10);
 const CHECK_INTERVAL = Duration.seconds(1);
@@ -39,19 +44,77 @@ type Claimed = Option.Option<EffectOutbox.OrchestrationEffectV2>;
 export class CodexStartGate extends Context.Service<
   CodexStartGate,
   {
-    /** Runs one claim, telling it whose starts to leave in the outbox. */
+    /**
+     * Runs one claim, telling it whose starts to leave in the outbox. A claimed start holds a slot
+     * until the scope closes.
+     */
     readonly claim: <E>(
       claim: (heldInstances: ReadonlyArray<ProviderInstanceId>) => Effect.Effect<Claimed, E>,
-    ) => Effect.Effect<Claimed, E>;
+    ) => Effect.Effect<Claimed, E, Scope.Scope>;
     /** The instances whose starts this gate wakes itself. */
     readonly instances: Effect.Effect<ReadonlyArray<ProviderInstanceId>>;
-    readonly finished: (effectId: string) => Effect.Effect<void>;
     /** Gives the slot back while a claimed start waits for something else, then queues for a new one. */
     readonly park: <A, E>(effectId: string, wait: Effect.Effect<A, E>) => Effect.Effect<A, E>;
     /** Wakes waiting starts when the gate opens and marks them as waiting until then. */
     readonly run: Effect.Effect<never>;
   }
 >()("t3/orchestration-v2/CodexStartGate") {}
+
+/**
+ * Turns the agents work on or are starting, with the provider session that runs each. One that waits
+ * for a thread it asked for work, or for the user, is left out: it would keep the start it waits for
+ * out. So is one whose provider turns all ended, which nothing would end any more.
+ */
+export const activeTurnsQuery = (
+  sql: SqlClient.SqlClient,
+  codex: ReadonlyArray<ProviderInstanceId>,
+  starting: ReadonlyArray<RunId>,
+) => {
+  // SQLite needs the partial index's own WHERE term to use it; a narrower one does not count.
+  const indexed = (run: "r" | "c") =>
+    sql`${sql(run)}.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')`;
+  return sql<{ readonly run_id: RunId; readonly session_id: ProviderSessionId | null }>`
+    SELECT r.run_id, s.provider_session_id AS session_id
+    FROM orchestration_v2_projection_runs r
+    LEFT JOIN orchestration_v2_projection_provider_threads s
+      ON s.provider_thread_id = r.provider_thread_id
+    WHERE ${indexed("r")}
+      AND r.status IN ('starting', 'running')
+      AND r.provider_instance_id IN ${sql.in(codex)}
+      AND (r.status = 'running' OR r.run_id IN (
+        SELECT value FROM json_each(${JSON.stringify(starting)})
+      ))
+      AND (
+        NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_turns p
+          WHERE p.run_attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
+        ) OR EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_turns p
+          WHERE p.run_attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
+            AND p.status IN ('pending', 'running')
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runtime_requests q
+        WHERE q.thread_id = r.thread_id AND q.status = 'pending'
+      )
+      AND r.thread_id NOT IN (
+        SELECT requester FROM (
+          SELECT c.thread_id, COALESCE(
+            json_extract(t.payload_json, '$.delegatedFrom.threadId'),
+            CASE WHEN json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+              THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
+            json_extract(m.payload_json, '$.senderThreadId')
+          ) AS requester
+          FROM orchestration_v2_projection_runs c
+          JOIN orchestration_v2_projection_threads t ON t.thread_id = c.thread_id
+          LEFT JOIN orchestration_v2_projection_messages m
+            ON m.message_id = json_extract(c.payload_json, '$.userMessageId')
+          WHERE ${indexed("c")} AND c.status IN ('preparing', 'starting', 'running')
+        ) WHERE requester IS NOT NULL AND requester <> thread_id
+      )
+  `;
+};
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -61,6 +124,7 @@ const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const memory = (yield* AgentMemoryReader)("codex").pipe(
     Effect.provideService(FileSystem.FileSystem, yield* FileSystem.FileSystem),
     Effect.provideService(AgentScope, yield* AgentScope),
@@ -69,6 +133,8 @@ const make = Effect.gen(function* () {
   const wake = yield* Queue.sliding<void>(1);
   /** Claimed starts by effect, until they finish and settle. */
   const starting = new Map<string, { readonly runId: RunId; until: number }>();
+
+  let memoryFullSince: number | undefined;
 
   const instances = registry.listInstances.pipe(
     Effect.map((all) =>
@@ -84,43 +150,24 @@ const make = Effect.gen(function* () {
       WHERE e.status = 'pending' AND e.effect_type = 'provider-turn.start'
         AND r.provider_instance_id IN ${sql.in(codex)}
       ORDER BY e.available_at, e.created_at, e.effect_id
-    `.pipe(Effect.withTracerEnabled(false));
+    `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
 
-  /**
-   * Turns that can end on their own. One that waits for a thread it asked for work, or for the
-   * user, does not count: it would keep the start it waits for out.
-   */
-  const activeTurns = (codex: ReadonlyArray<ProviderInstanceId>) =>
-    sql<{ readonly active: number }>`
-      SELECT COUNT(*) AS active FROM orchestration_v2_projection_runs r
-      WHERE r.status IN ('starting', 'running')
-        AND r.provider_instance_id IN ${sql.in(codex)}
-        AND (r.status = 'running' OR r.run_id IN (
-          SELECT value FROM json_each(${JSON.stringify([...starting.values()].map((start) => start.runId))})
-        ))
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_runtime_requests q
-          WHERE q.thread_id = r.thread_id AND q.status = 'pending'
-        )
-        AND r.thread_id NOT IN (
-          SELECT requester FROM (
-            SELECT c.thread_id, COALESCE(
-              json_extract(t.payload_json, '$.delegatedFrom.threadId'),
-              CASE WHEN json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
-              json_extract(m.payload_json, '$.senderThreadId')
-            ) AS requester
-            FROM orchestration_v2_projection_runs c
-            JOIN orchestration_v2_projection_threads t ON t.thread_id = c.thread_id
-            LEFT JOIN orchestration_v2_projection_messages m
-              ON m.message_id = json_extract(c.payload_json, '$.userMessageId')
-            WHERE c.status IN ('preparing', 'starting', 'running')
-          ) WHERE requester IS NOT NULL AND requester <> thread_id
-        )
-    `.pipe(
+  /** A run left as running after its session ended counts for nothing. */
+  const activeTurns = Effect.fnUntraced(function* (codex: ReadonlyArray<ProviderInstanceId>) {
+    const claimed = new Set([...starting.values()].map((start) => start.runId));
+    const rows = yield* activeTurnsQuery(sql, codex, [...claimed]).pipe(
+      NodeSqliteClient.readOnly,
       Effect.withTracerEnabled(false),
-      Effect.map((rows) => rows[0]?.active ?? 0),
     );
+    const live = yield* Effect.filter(rows, ({ run_id, session_id }) =>
+      claimed.has(run_id)
+        ? Effect.succeed(true)
+        : session_id === null
+          ? Effect.succeed(false)
+          : sessions.isLive(session_id),
+    );
+    return live.length;
+  });
 
   const isOpen = Effect.fnUntraced(function* (codex: ReadonlyArray<ProviderInstanceId>) {
     const now = yield* Clock.currentTimeMillis;
@@ -132,7 +179,12 @@ const make = Effect.gen(function* () {
     // With no turn left to free memory, waiting would never end.
     if (active === 0) return true;
     const reading = yield* memory;
-    return reading === undefined || (reading.used < MEMORY_FULL && !reading.stalled);
+    if (reading === undefined || (reading.used < MEMORY_FULL && !reading.stalled)) {
+      memoryFullSince = undefined;
+      return true;
+    }
+    memoryFullSince ??= now;
+    return starting.size === 0 && now - memoryFullSince >= Duration.toMillis(MEMORY_HOLD_LIMIT);
   });
   // A gate that cannot read its state must not stop every start; the limits return with the next read.
   const openOrUnknown = (codex: ReadonlyArray<ProviderInstanceId>) =>
@@ -142,41 +194,16 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const claim: CodexStartGate["Service"]["claim"] = Effect.fnUntraced(function* (run) {
-    const codex = yield* instances;
-    if (codex.length === 0) return yield* run([]);
-    return yield* lock.withPermits(1)(
-      Effect.gen(function* () {
-        const pending = yield* pendingStarts(codex).pipe(Effect.orElseSucceed(() => []));
-        const open = pending.length > 0 && (yield* openOrUnknown(codex));
-        if (pending.length > 0) yield* Queue.offer(wake, undefined);
-        const claimed = yield* run(open ? [] : codex);
-        if (
-          open &&
-          Option.isSome(claimed) &&
-          claimed.value.request.type === "provider-turn.start"
-        ) {
-          const { id, threadId, request } = claimed.value;
-          const isCodex =
-            pending.some((start) => start.run_id === request.runId) ||
-            (yield* projections.getRun(threadId, request.runId).pipe(
-              Effect.map((run) => run !== undefined && codex.includes(run.providerInstanceId)),
-              Effect.orElseSucceed(() => true),
-            ));
-          if (isCodex) starting.set(id, { runId: request.runId, until: Infinity });
-        }
-        return claimed;
-      }),
-    );
-  });
-
-  const markWaiting = Effect.fn("CodexStartGate.markWaiting")(function* (
+  /** Shows a start as waiting, or as no longer waiting, for the gate. */
+  const setWaiting = Effect.fn("CodexStartGate.setWaiting")(function* (
     threadId: ThreadId,
     runId: RunId,
+    waiting: boolean,
   ) {
     const run = yield* projections.getRun(threadId, runId);
-    if (run?.status !== "starting" || run.activeAttemptId === null || run.startWait !== undefined)
-      return;
+    const shown = run?.startWait !== undefined && run.startWait.ended !== true;
+    if (run?.status !== "starting" || run.activeAttemptId === null || shown === waiting) return;
+    const retries = run.startWait?.retries ?? 0;
     yield* eventSink.writeIfRunCurrent({
       threadId,
       runId,
@@ -190,27 +217,78 @@ const make = Effect.gen(function* () {
           runId,
           providerInstanceId: run.providerInstanceId,
           occurredAt: yield* DateTime.now,
-          payload: { ...run, startWait: { retries: 0 } },
+          payload: { ...run, startWait: waiting ? { retries } : { retries, ended: true } },
         },
       ],
     });
   });
 
+  const claim: CodexStartGate["Service"]["claim"] = Effect.fnUntraced(function* (run) {
+    const codex = yield* instances;
+    if (codex.length === 0) return yield* run([]);
+    return yield* lock.withPermits(1)(
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const pending = yield* pendingStarts(codex).pipe(Effect.orElseSucceed(() => []));
+          const open = pending.length > 0 && (yield* restore(openOrUnknown(codex)));
+          if (pending.length > 0) yield* Queue.offer(wake, undefined);
+          const claimed = yield* restore(run(open ? [] : codex));
+          if (
+            !open ||
+            Option.isNone(claimed) ||
+            claimed.value.request.type !== "provider-turn.start"
+          )
+            return claimed;
+          const { id, threadId, request } = claimed.value;
+          const isCodex =
+            pending.some((start) => start.run_id === request.runId) ||
+            (yield* projections.getRun(threadId, request.runId).pipe(
+              Effect.map(
+                (found) => found !== undefined && codex.includes(found.providerInstanceId),
+              ),
+              Effect.orElseSucceed(() => true),
+            ));
+          if (!isCodex) return claimed;
+          starting.set(id, { runId: request.runId, until: Infinity });
+          yield* Effect.addFinalizer(() =>
+            Effect.gen(function* () {
+              const start = starting.get(id);
+              if (start !== undefined)
+                start.until = (yield* Clock.currentTimeMillis) + Duration.toMillis(SETTLE);
+            }),
+          );
+          yield* setWaiting(threadId, request.runId, false).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not show that a Codex start went ahead", cause),
+            ),
+          );
+          return claimed;
+        }),
+      ),
+    );
+  });
+
   const check = Effect.gen(function* () {
     const codex = yield* instances;
-    const pending = codex.length === 0 ? [] : yield* pendingStarts(codex);
-    if (pending.length === 0) return false;
-    const now = DateTime.formatIso(yield* DateTime.now);
-    const due = pending.filter((start) => start.available_at <= now);
-    if (due.length > 0) {
-      if (yield* lock.withPermits(1)(openOrUnknown(codex)))
-        yield* outbox.notifyAvailable(["turns"]);
-      else
-        yield* Effect.forEach(due, (start) => markWaiting(start.thread_id, start.run_id), {
-          discard: true,
-        });
-    }
-    return true;
+    // Under the lock, so a start claimed meanwhile is not marked as waiting again.
+    return yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        const pending = codex.length === 0 ? [] : yield* pendingStarts(codex);
+        if (pending.length === 0) {
+          memoryFullSince = undefined;
+          return false;
+        }
+        const now = DateTime.formatIso(yield* DateTime.now);
+        const due = pending.filter((start) => start.available_at <= now);
+        if (due.length === 0) return true;
+        if (yield* openOrUnknown(codex)) yield* outbox.notifyAvailable(["turns"]);
+        else
+          yield* Effect.forEach(due, (start) => setWaiting(start.thread_id, start.run_id, true), {
+            discard: true,
+          });
+        return true;
+      }),
+    );
   }).pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning("Could not wake waiting Codex starts", cause).pipe(Effect.as(true)),
@@ -247,11 +325,6 @@ const make = Effect.gen(function* () {
   return CodexStartGate.of({
     claim,
     instances,
-    finished: Effect.fnUntraced(function* (effectId) {
-      const start = starting.get(effectId);
-      if (start !== undefined)
-        start.until = (yield* Clock.currentTimeMillis) + Duration.toMillis(SETTLE);
-    }),
     park,
     run: check.pipe(
       Effect.flatMap((pending) =>

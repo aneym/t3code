@@ -965,7 +965,8 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       yield* Deferred.await(sent);
       yield* TestClock.adjust("5 minutes");
       memory.stalled = false;
-      yield* TestClock.adjust("5 seconds");
+      // Past the check that sees the stall end: the app-server still gets time to answer.
+      yield* TestClock.adjust("45 seconds");
       yield* Deferred.succeed(thaw, undefined);
       assert.isTrue(Exit.isSuccess(yield* Fiber.join(start)));
       yield* harness.ensureThread({ threadId: ThreadId.make("thread-after-thaw") });

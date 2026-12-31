@@ -3,6 +3,7 @@ import {
   type McpServerName,
   type McpServerProjectOverride,
   ModelSelection,
+  PositiveInt,
   ProjectId,
   ProjectScript,
   PROVIDER_DISPLAY_NAMES,
@@ -618,6 +619,18 @@ function readInstanceBinaryPaths(file: unknown): unknown {
   return { ...file, providerInstances };
 }
 
+const isPositiveInt = Schema.is(PositiveInt);
+
+/** Edited by hand only, so a mistyped limit falls back to its default instead of resetting every setting. */
+function readCodexStartLimits(file: unknown): unknown {
+  if (!Predicate.isObject(file) || file.codexStartLimits === undefined) return file;
+  const limits = Predicate.isObject(file.codexStartLimits) ? file.codexStartLimits : {};
+  const codexStartLimits = Object.fromEntries(
+    Object.entries(limits).filter(([, limit]) => isPositiveInt(limit)),
+  );
+  return { ...file, codexStartLimits };
+}
+
 /**
  * A settings file as the server reads it: its settings, or the defaults when the file or its
  * legacy fields are rejected, with the cause. Pure, so the CLI reads files as the server does.
@@ -630,7 +643,9 @@ function decodeSettingsFile(
   const decoded = Exit.isFailure(parsed)
     ? parsed
     : decodePersistedServerSettingsExit(
-        managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(parsed.value))),
+        managed.withDefaults(
+          readCodexStartLimits(readInstanceBinaryPaths(readMcpServerSnippets(parsed.value))),
+        ),
       );
   const legacy = decodeLegacyProviderSettingsJsonExit(raw);
   const failure = Exit.isFailure(decoded)

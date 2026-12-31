@@ -235,7 +235,7 @@ function summarizeThreadRun(
   );
   const waiting = run.status === "starting" ? run.startWait : undefined;
   const phase =
-    waiting === undefined
+    waiting === undefined || waiting.ended === true
       ? startupPhaseFor(projection, session)
       : waiting.retries > 0
         ? "retrying"

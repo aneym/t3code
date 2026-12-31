@@ -193,6 +193,30 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }),
     ).pipe(Effect.provide(layerServerSettings())),
   );
+  it.effect.each([
+    {
+      limits: '{ "startsAtOnce": 0, "activeTurns": 7 }',
+      read: { startsAtOnce: 4, activeTurns: 7 },
+    },
+    {
+      limits: '{ "startsAtOnce": 2, "activeTurns": "x" }',
+      read: { startsAtOnce: 2, activeTurns: 30 },
+    },
+    { limits: "12", read: { startsAtOnce: 4, activeTurns: 30 } },
+  ])("reads the Codex start limits $limits without resetting other settings", ({ limits, read }) =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.writeFileString(
+        config.settingsPath,
+        `{ "codexStartLimits": ${limits}, "enableAgentBrowserAccess": false, "responseStreamingMode": "turn" }`,
+      );
+      const settings = yield* (yield* ServerSettingsModule.ServerSettingsService).getSettings;
+      assert.deepEqual(settings.codexStartLimits, read);
+      assert.isTrue(settings.continueThreadsAfterServerUpdate);
+      assert.equal(settings.responseStreamingMode, "turn");
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
   it.effect("migrates saved token delivery to paragraph buffering without resetting settings", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;

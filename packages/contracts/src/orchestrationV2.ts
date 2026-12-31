@@ -964,9 +964,11 @@ export const OrchestrationV2Run = Schema.Struct({
   steerWhenReadyRunId: Schema.optional(RunId),
   /**
    * While `starting`: the server holds the turn back until the provider has room, or for a retry
-   * after the provider process was lost before it got the prompt.
+   * after the provider process was lost before it got the prompt. `ended` once the start went ahead.
    */
-  startWait: Schema.optional(Schema.Struct({ retries: NonNegativeInt })),
+  startWait: Schema.optional(
+    Schema.Struct({ retries: NonNegativeInt, ended: Schema.optional(Schema.Literal(true)) }),
+  ),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
