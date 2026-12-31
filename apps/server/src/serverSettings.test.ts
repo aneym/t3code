@@ -22,6 +22,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
@@ -197,14 +198,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     {
       limits: '{ "startsAtOnce": 0, "activeTurns": 7 }',
       read: { startsAtOnce: 4, activeTurns: 7 },
+      ignored: "codexStartLimits.startsAtOnce",
     },
     {
       limits: '{ "startsAtOnce": 2, "activeTurns": "x" }',
       read: { startsAtOnce: 2, activeTurns: 30 },
+      ignored: "codexStartLimits.activeTurns",
     },
-    { limits: "12", read: { startsAtOnce: 4, activeTurns: 30 } },
-  ])("reads the Codex start limits $limits without resetting other settings", ({ limits, read }) =>
-    Effect.gen(function* () {
+    {
+      limits: "12",
+      read: { startsAtOnce: 4, activeTurns: 30 },
+      ignored: "codexStartLimits",
+    },
+  ])("reads the Codex start limits $limits without resetting other settings", (example) => {
+    const { limits, read, ignored } = example;
+    const warnings: Array<unknown> = [];
+    return Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
       const fs = yield* FileSystem.FileSystem;
       yield* fs.writeFileString(
@@ -215,8 +224,26 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.deepEqual(settings.codexStartLimits, read);
       assert.isTrue(settings.continueThreadsAfterServerUpdate);
       assert.equal(settings.responseStreamingMode, "turn");
-    }).pipe(Effect.provide(layerServerSettings())),
-  );
+      assert.deepEqual(warnings, [
+        ["ignoring invalid values in settings.json, using their defaults", { settings: [ignored] }],
+      ]);
+    }).pipe(
+      Effect.provide(
+        layerServerSettings().pipe(
+          Layer.provideMerge(
+            Logger.layer(
+              [
+                Logger.make(({ logLevel, message }) => {
+                  if (logLevel === "Warn") warnings.push(message);
+                }),
+              ],
+              { mergeWithExisting: false },
+            ),
+          ),
+        ),
+      ),
+    );
+  });
   it.effect("migrates saved token delivery to paragraph buffering without resetting settings", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;

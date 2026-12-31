@@ -1,4 +1,9 @@
-import type { ProviderInstanceId, ProviderSessionId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  type ProviderInstanceId,
+  type ProviderSessionId,
+  RunId,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -11,6 +16,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -34,6 +40,15 @@ const IDLE_INTERVAL = Duration.seconds(30);
 /** A delegate waiting longer than this for its provider's allowance gives its slot back. */
 const PARK_AFTER = Duration.seconds(1);
 
+export class CodexStartGateError extends Schema.TaggedError<CodexStartGateError>()(
+  "CodexStartGateError",
+  { runId: RunId, cause: Schema.Defect() },
+) {
+  override get message() {
+    return `Could not end the wait of the Codex start for run ${this.runId}.`;
+  }
+}
+
 type Claimed = Option.Option<EffectOutbox.OrchestrationEffectV2>;
 
 /**
@@ -51,6 +66,11 @@ export class CodexStartGate extends Context.Service<
     readonly claim: <E>(
       claim: (heldInstances: ReadonlyArray<ProviderInstanceId>) => Effect.Effect<Claimed, E>,
     ) => Effect.Effect<Claimed, E, Scope.Scope>;
+    /**
+     * Ends the waiting mark of a claimed start. The start must not run when this fails: a restart
+     * sends a marked one again, even if Codex already has its prompt.
+     */
+    readonly begin: (threadId: ThreadId, runId: RunId) => Effect.Effect<void, CodexStartGateError>;
     /** The instances whose starts this gate wakes itself. */
     readonly instances: Effect.Effect<ReadonlyArray<ProviderInstanceId>>;
     /** Gives the slot back while a claimed start waits for something else, then queues for a new one. */
@@ -143,8 +163,17 @@ const make = Effect.gen(function* () {
   );
 
   const pendingStarts = (codex: ReadonlyArray<ProviderInstanceId>) =>
-    sql<{ readonly run_id: RunId; readonly thread_id: ThreadId; readonly available_at: string }>`
-      SELECT r.run_id, r.thread_id, e.available_at
+    sql<{
+      readonly run_id: RunId;
+      readonly thread_id: ThreadId;
+      readonly available_at: string;
+      readonly unmarked: 0 | 1;
+    }>`
+      SELECT r.run_id, r.thread_id, e.available_at,
+        r.status = 'starting' AND (
+          json_type(r.payload_json, '$.startWait') IS NULL
+          OR json_type(r.payload_json, '$.startWait.ended') IS NOT NULL
+        ) AS unmarked
       FROM orchestration_v2_effect_outbox e
       JOIN orchestration_v2_projection_runs r ON r.run_id = json_extract(e.payload_json, '$.runId')
       WHERE e.status = 'pending' AND e.effect_type = 'provider-turn.start'
@@ -172,18 +201,16 @@ const make = Effect.gen(function* () {
   const isOpen = Effect.fnUntraced(function* (codex: ReadonlyArray<ProviderInstanceId>) {
     const now = yield* Clock.currentTimeMillis;
     for (const [effectId, start] of starting) if (start.until <= now) starting.delete(effectId);
+    // Read even while a limit closes the gate, so the hold counts one unbroken squeeze.
+    const reading = yield* memory;
+    const full = reading !== undefined && (reading.used >= MEMORY_FULL || reading.stalled);
+    memoryFullSince = full ? (memoryFullSince ?? now) : undefined;
     const { codexStartLimits: limits } = yield* settings.getSettings;
     if (starting.size >= limits.startsAtOnce) return false;
     const active = yield* activeTurns(codex);
     if (active >= limits.activeTurns) return false;
     // With no turn left to free memory, waiting would never end.
-    if (active === 0) return true;
-    const reading = yield* memory;
-    if (reading === undefined || (reading.used < MEMORY_FULL && !reading.stalled)) {
-      memoryFullSince = undefined;
-      return true;
-    }
-    memoryFullSince ??= now;
+    if (active === 0 || memoryFullSince === undefined) return true;
     return starting.size === 0 && now - memoryFullSince >= Duration.toMillis(MEMORY_HOLD_LIMIT);
   });
   // A gate that cannot read its state must not stop every start; the limits return with the next read.
@@ -202,9 +229,10 @@ const make = Effect.gen(function* () {
   ) {
     const run = yield* projections.getRun(threadId, runId);
     const shown = run?.startWait !== undefined && run.startWait.ended !== true;
-    if (run?.status !== "starting" || run.activeAttemptId === null || shown === waiting) return;
+    if (run?.status !== "starting" || run.activeAttemptId === null || shown === waiting)
+      return true;
     const retries = run.startWait?.retries ?? 0;
-    yield* eventSink.writeIfRunCurrent({
+    const { committed } = yield* eventSink.writeIfRunCurrent({
       threadId,
       runId,
       activeAttemptId: run.activeAttemptId,
@@ -221,6 +249,7 @@ const make = Effect.gen(function* () {
         },
       ],
     });
+    return committed;
   });
 
   const claim: CodexStartGate["Service"]["claim"] = Effect.fnUntraced(function* (run) {
@@ -257,11 +286,6 @@ const make = Effect.gen(function* () {
                 start.until = (yield* Clock.currentTimeMillis) + Duration.toMillis(SETTLE);
             }),
           );
-          yield* setWaiting(threadId, request.runId, false).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Could not show that a Codex start went ahead", cause),
-            ),
-          );
           return claimed;
         }),
       ),
@@ -283,9 +307,11 @@ const make = Effect.gen(function* () {
         if (due.length === 0) return true;
         if (yield* openOrUnknown(codex)) yield* outbox.notifyAvailable(["turns"]);
         else
-          yield* Effect.forEach(due, (start) => setWaiting(start.thread_id, start.run_id, true), {
-            discard: true,
-          });
+          yield* Effect.forEach(
+            due.filter((start) => start.unmarked === 1),
+            (start) => setWaiting(start.thread_id, start.run_id, true),
+            { discard: true },
+          );
         return true;
       }),
     );
@@ -322,8 +348,18 @@ const make = Effect.gen(function* () {
       );
     });
 
+  const begin: CodexStartGate["Service"]["begin"] = Effect.fn("CodexStartGate.begin")(
+    function* (threadId, runId) {
+      if (!(yield* setWaiting(threadId, runId, false)))
+        return yield* Effect.fail("The run changed while its wait ended.");
+    },
+    (effect, _threadId, runId) =>
+      effect.pipe(Effect.mapError((cause) => new CodexStartGateError({ runId, cause }))),
+  );
+
   return CodexStartGate.of({
     claim,
+    begin,
     instances,
     park,
     run: check.pipe(

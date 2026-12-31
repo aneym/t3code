@@ -621,6 +621,16 @@ function readInstanceBinaryPaths(file: unknown): unknown {
 
 const isPositiveInt = Schema.is(PositiveInt);
 
+/** The names of the Codex start limits that `readCodexStartLimits` ignores. */
+function ignoredCodexStartLimits(file: unknown): ReadonlyArray<string> {
+  if (!Predicate.isObject(file) || file.codexStartLimits === undefined) return [];
+  const limits = file.codexStartLimits;
+  if (!Predicate.isObject(limits)) return ["codexStartLimits"];
+  return ["startsAtOnce", "activeTurns"].flatMap((name) =>
+    limits[name] === undefined || isPositiveInt(limits[name]) ? [] : [`codexStartLimits.${name}`],
+  );
+}
+
 /** Edited by hand only, so a mistyped limit falls back to its default instead of resetting every setting. */
 function readCodexStartLimits(file: unknown): unknown {
   if (!Predicate.isObject(file) || file.codexStartLimits === undefined) return file;
@@ -669,7 +679,12 @@ function decodeSettingsFile(
           sidebarAutoSettleOnMerge: false,
           promptSuggestionsEnabled: false,
         };
-  return { settings, legacy: Exit.isSuccess(legacy) ? legacy.value : undefined, failure };
+  return {
+    settings,
+    legacy: Exit.isSuccess(legacy) ? legacy.value : undefined,
+    failure,
+    ignored: Exit.isSuccess(parsed) ? ignoredCodexStartLimits(parsed.value) : [],
+  };
 }
 
 const LEGACY_BITBUCKET_SECRET_NAMES: Readonly<Record<string, string>> = {
@@ -1097,6 +1112,10 @@ const make = Effect.gen(function* () {
         legacySourceControl = { bitbucket: file.legacy.bitbucket, github: file.legacy.github };
       }
       settings = file.settings;
+      if (file.ignored.length > 0)
+        yield* Effect.logWarning("ignoring invalid values in settings.json, using their defaults", {
+          settings: file.ignored,
+        });
       if (file.failure !== undefined) {
         parseFailure = Option.some(Cause.squash(file.failure));
         yield* Effect.logWarning("failed to parse settings.json, using defaults", {

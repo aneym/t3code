@@ -995,6 +995,8 @@ export const layerWithOptions = (
               yield* outbox.clearCancellation(effect.id);
               return true;
             }
+            if (effect.request.type === "provider-turn.start")
+              yield* startGate?.begin(effect.threadId, effect.request.runId) ?? Effect.void;
             return false;
           }).pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (cancelledBeforeExecution) return true;

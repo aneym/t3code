@@ -65,6 +65,10 @@ const makeServer = Effect.fnUntraced(function* (
   const endedSessions = new Set<string>();
   /** What happens to a start between its claim and its run. */
   const beforeRun = new Map<string, "cancel" | "interrupt">();
+  /** Starts whose waiting mark cannot be ended once. */
+  const stuckMarks = new Set<string>();
+  const marksAtRun = new Map<string, OrchestrationV2Run["startWait"]>();
+  let gateRunReads = 0;
   let events = 0;
   let mostStarting = 0;
   let startingNow = 0;
@@ -153,6 +157,22 @@ const makeServer = Effect.fnUntraced(function* (
     Layer.provide(
       Layer.mergeAll(
         NodeServices.layer,
+        Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+          ...projections,
+          getRun: (...args) => {
+            gateRunReads++;
+            return projections.getRun(...args);
+          },
+        }),
+        Layer.succeed(EventSink.EventSinkV2, {
+          ...sink,
+          writeIfRunCurrent: (input) =>
+            input.events.some(
+              (event) => event.type === "run.updated" && event.payload.startWait?.ended === true,
+            ) && stuckMarks.delete(nameOf(input))
+              ? Effect.succeed({ committed: false, storedEvents: [] })
+              : sink.writeIfRunCurrent(input),
+        }),
         ServerSettings.layerTest({ codexStartLimits: limits }),
         Layer.succeed(ProviderSessionManager.ProviderSessionManagerV2, {
           isLive: (id: ProviderSessionId) => Effect.sync(() => !endedSessions.has(id)),
@@ -204,6 +224,7 @@ const makeServer = Effect.fnUntraced(function* (
             const name = nameOf(effect);
             executed.push(effect.request.type === "provider-turn.start" ? name : `steer ${name}`);
             if (effect.request.type !== "provider-turn.start") return;
+            marksAtRun.set(name, (yield* run(name).pipe(Effect.orDie)).startWait);
             mostStarting = Math.max(mostStarting, ++startingNow);
             const hold = holds.get(name);
             if (hold) {
@@ -227,6 +248,9 @@ const makeServer = Effect.fnUntraced(function* (
     ),
     endedSessions,
     beforeRun,
+    stuckMarks,
+    marksAtRun,
+    gateRunReads: () => gateRunReads,
     outbox,
     memory,
     executed,
@@ -423,6 +447,69 @@ test(
       yield* server.add("next");
       yield* TestClock.adjust("1 minute");
       assert.deepEqual(server.executed, ["new"], "a turn that works still takes room");
+    }),
+  ),
+);
+
+test(
+  "a start runs only once its waiting mark has ended, as a restart resends a marked one",
+  isolated(
+    Effect.gen(function* () {
+      const server = yield* makeServer({ startsAtOnce: 1, activeTurns: 1 });
+      yield* server.add("working");
+      yield* server.add("held");
+      yield* TestClock.adjust("15 seconds");
+      assert.deepEqual((yield* server.run("held")).startWait, { retries: 0 });
+
+      server.stuckMarks.add("held");
+      yield* server.end("working");
+      yield* TestClock.adjust("2 seconds");
+      assert.isFalse(server.stuckMarks.has("held"), "the start was claimed");
+      assert.deepEqual(server.executed, ["working"]);
+      assert.deepEqual((yield* server.run("held")).startWait, { retries: 0 });
+
+      yield* TestClock.adjust("15 seconds");
+      assert.deepEqual(server.executed, ["working", "held"]);
+      assert.deepEqual(server.marksAtRun.get("held"), { retries: 0, ended: true });
+    }),
+  ),
+);
+
+test(
+  "waiting starts that are marked are not read again while they wait",
+  isolated(
+    Effect.gen(function* () {
+      const server = yield* makeServer({ startsAtOnce: 1, activeTurns: 1 });
+      yield* server.add("working");
+      for (const name of ["a", "b"]) yield* server.add(name);
+      yield* TestClock.adjust("15 seconds");
+      const reads = server.gateRunReads();
+      yield* TestClock.adjust("1 minute");
+      assert.equal(server.gateRunReads(), reads);
+    }),
+  ),
+);
+
+test(
+  "a squeeze that ended while a limit held the starts does not shorten the next one",
+  isolated(
+    Effect.gen(function* () {
+      const server = yield* makeServer({ startsAtOnce: 4, activeTurns: 2 });
+      server.memory.reading = { used: 0.95, stalled: false };
+      yield* server.add("long", { status: "running" });
+      yield* server.add("a");
+      yield* TestClock.adjust("1 minute");
+      yield* server.add("other", { status: "running" });
+      yield* TestClock.adjust("5 seconds");
+      server.memory.reading = { used: 0.5, stalled: false };
+      yield* TestClock.adjust("10 minutes");
+      server.memory.reading = { used: 0.95, stalled: false };
+      yield* TestClock.adjust("5 seconds");
+      yield* server.end("other");
+      yield* TestClock.adjust("4 minutes");
+      assert.deepEqual(server.executed, []);
+      yield* TestClock.adjust("1 minute");
+      assert.deepEqual(server.executed, ["a"]);
     }),
   ),
 );
