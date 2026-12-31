@@ -3539,6 +3539,8 @@
   "9fe662d0d3580421": ["Läser in regler och färdigheter för ", ["provider"]],
   "40672ba298cf084b": ["Återupptar sessionen för ", ["provider"]],
   "8d197b81c6f5e184": ["Ansluter till ", ["provider"]],
+  "53acaf54bd001de4": ["Väntar på att starta: ", ["provider"], " är upptagen på den här datorn"],
+  "4eaea48aa13b04f3": [["provider"], " svarade inte. Försöker snart igen"],
   "050c92d7ab3abe95": ["Startar ", ["provider"]],
   "f000b56920d8deae": "Startar",
   "552052a11ae4c14c": "Inaktiv",

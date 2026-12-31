@@ -34,6 +34,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -326,6 +327,9 @@ const refusedBeforePrompt = (error: unknown): boolean =>
 
 // The provider may have acted on a request it never answered, so a retry could duplicate it.
 const OUTCOME_UNKNOWN_TAGS = ["CodexAppServerUnresponsiveError"] as const;
+
+/** Each wait before another start of a turn whose agent process was lost before it got the prompt. */
+const START_RETRY_DELAYS = [15, 30, 60, 120, 240].map(Duration.seconds);
 
 const outcomeUnknown = (error: unknown): boolean =>
   OUTCOME_UNKNOWN_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
@@ -1797,6 +1801,66 @@ export const layer: Layer.Layer<
           return CUT_TURN_SETTLED;
         }
       }
+      // Only for a start that sent no prompt: nothing ran, so the same message can go out again.
+      const requeueUnsentStart = Effect.fn("ProviderTurnStartService.requeueUnsentStart")(
+        function* (expectedStatus: "starting" | "running") {
+          const retries = (run.startWait?.retries ?? 0) + 1;
+          const delay = START_RETRY_DELAYS[retries - 1];
+          if (delay === undefined || (yield* runControls.hasUnpairedRunInterruptRequest()))
+            return false;
+          const now = yield* DateTime.now;
+          const base = {
+            threadId,
+            runId,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+          };
+          const eventId = idAllocator.allocate.event({ threadId });
+          const { committed } = yield* eventSink.writeIfRunCurrent({
+            threadId,
+            runId,
+            activeAttemptId: attempt.id,
+            expectedStatus,
+            events: [
+              {
+                ...base,
+                id: yield* eventId,
+                type: "run.updated",
+                payload: { ...run, status: "starting", startedAt: null, startWait: { retries } },
+              },
+              {
+                ...base,
+                id: yield* eventId,
+                type: "run-attempt.updated",
+                nodeId: rootNode.id,
+                payload: { ...attempt, status: "pending", startedAt: null },
+              },
+              {
+                ...base,
+                id: yield* eventId,
+                type: "node.updated",
+                nodeId: rootNode.id,
+                payload: { ...rootNode, status: "pending", startedAt: null },
+              },
+            ],
+            effects: [
+              {
+                id: `effect:start-retry:${attempt.id}:${retries}`,
+                commandId: CommandId.make(`command:start-retry:${attempt.id}:${retries}`),
+                threadId,
+                request: { type: "provider-turn.start", runId },
+                availableAt: DateTime.addDuration(now, delay),
+              },
+            ],
+          });
+          return committed;
+        },
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Could not queue another start of a turn", { runId, cause }).pipe(
+            Effect.as(false),
+          ),
+        ),
+      );
       const loadFromProvider = Effect.fn("ProviderTurnStartService.loadFromProvider")(function* (
         load: Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapter.ProviderAdapterError>,
       ) {
@@ -1805,6 +1869,8 @@ export const layer: Layer.Layer<
         if (input.willRetry === true && !outcomeUnknown(loaded.failure)) {
           return yield* loaded.failure;
         }
+        if (outcomeUnknown(loaded.failure) && (yield* requeueUnsentStart("starting")))
+          return undefined;
         yield* settleStartFailure({
           signal: "provider-thread-load-failure",
           title: "Provider turn failed to start",
@@ -3473,6 +3539,9 @@ export const layer: Layer.Layer<
           baseline,
         ),
         recoverLostNativeSession,
+        ...(session.driver === "codex" && {
+          requeueUnsentStart: () => requeueUnsentStart("running"),
+        }),
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
           subagent.childThreadId === null ? [] : [subagent.childThreadId],

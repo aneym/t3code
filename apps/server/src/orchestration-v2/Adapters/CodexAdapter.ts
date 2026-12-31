@@ -117,6 +117,7 @@ import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -142,6 +143,7 @@ import {
   resolveAttachmentPathById,
 } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import { AgentMemoryReader } from "../../process/agentMemory.ts";
 import * as WindowsProcessEnvironment from "../../process/windowsProcessEnvironment.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
@@ -595,6 +597,9 @@ function codexMcpToolOutput(
 const MCP_APP_CAPTURE_TIMEOUT = "20 seconds";
 // Session setup and turn start requests answer promptly; silence this long means a wedged app-server.
 const CODEX_APP_SERVER_REQUEST_DEADLINE = "2 minutes";
+// A throttled app-server answers once memory frees up; replacing it ends the work of every thread.
+const CODEX_APP_SERVER_STALL_CHECK = Duration.seconds(30);
+const CODEX_APP_SERVER_STALL_CHECKS = 16;
 
 class CodexAppServerUnresponsiveError extends Schema.TaggedError<CodexAppServerUnresponsiveError>()(
   "CodexAppServerUnresponsiveError",
@@ -2593,17 +2598,31 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           retired ? Effect.fail(new CodexAppServerRetiredError()) : Effect.void,
         );
         yield* client.awaitTermination.pipe(Effect.catch(retireAppServer), Effect.forkScoped);
+        const agentScope = yield* AgentScope;
+        const appServerSilent = Effect.gen(function* () {
+          yield* Effect.sleep(CODEX_APP_SERVER_REQUEST_DEADLINE);
+          const readMemory = (yield* AgentMemoryReader)("codex").pipe(
+            Effect.provideService(AgentScope, agentScope),
+          );
+          for (let checks = 0; (yield* readMemory)?.stalled === true; checks++) {
+            if (checks === CODEX_APP_SERVER_STALL_CHECKS) return;
+            yield* Effect.sleep(CODEX_APP_SERVER_STALL_CHECK);
+            // The stall may have ended just now, so a recovered app-server gets time to answer.
+            if ((yield* readMemory)?.stalled !== true)
+              yield* Effect.sleep(CODEX_APP_SERVER_STALL_CHECK);
+          }
+        }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem), Effect.as(undefined));
         // The outcome of an unanswered request is unknown, so it fails rather than retries.
         const withAppServerDeadline =
           (method: string) =>
           <A, E, R>(effect: Effect.Effect<A, E, R>) =>
             effect.pipe(
-              Effect.timeoutOrElse({
-                duration: CODEX_APP_SERVER_REQUEST_DEADLINE,
-                orElse: () => {
-                  const error = new CodexAppServerUnresponsiveError({ method });
-                  return retireAppServer(error).pipe(Effect.andThen(Effect.fail(error)));
-                },
+              Effect.map((value) => ({ value })),
+              Effect.raceFirst(appServerSilent),
+              Effect.flatMap((answer) => {
+                if (answer !== undefined) return Effect.succeed(answer.value);
+                const error = new CodexAppServerUnresponsiveError({ method });
+                return retireAppServer(error).pipe(Effect.andThen(Effect.fail(error)));
               }),
             );
         // Read per thread: a workspace's project config can add its own servers.
@@ -9103,6 +9122,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           (effect, threadId) => withRetryDeadline(effect, threadId),
         );
 
+        const promptsSent = new WeakSet<ProviderAdapter.ProviderAdapterTurnInput>();
         const startNativeTurn = Effect.fn("CodexAdapter.startNativeTurn")(
           function* (
             turnInput: ProviderAdapter.ProviderAdapterTurnInput,
@@ -9155,8 +9175,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       turnInput.modelSelection.model,
                     );
             }
+            yield* rejectIfRetired;
             pendingTurn.hasPrompt = input.length > 0;
             pendingTurn.startSent = true;
+            promptsSent.add(turnInput);
             const turnTrigger = pendingTurn.hasPrompt ? codexTurnTrigger(turnInput) : undefined;
             const started = yield* client
               .request("turn/start", {
@@ -10013,6 +10035,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     providerThreadId: turnInput.providerThread.id,
                     runId: turnInput.runId,
                     cause,
+                    ...(retired && !promptsSent.has(turnInput)
+                      ? { refusedBeforePrompt: true, runtimeLost: true }
+                      : {}),
                   }),
               ),
             );

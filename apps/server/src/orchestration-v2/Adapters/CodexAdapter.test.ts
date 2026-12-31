@@ -1,6 +1,7 @@
 import * as Path from "effect/Path";
 import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
 import { ServerConfig } from "../../config.ts";
+import { AgentMemoryReader } from "../../process/agentMemory.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { recordCodexSteers } from "./CodexSteerReceipts.ts";
@@ -930,8 +931,51 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         yield* TestClock.adjust("5 minutes");
         const settled = yield* Fiber.join(outcome);
         assert.isTrue(Option.isSome(settled) && failedOnDeadline(settled.value));
+        const failure = Option.isSome(settled) && Exit.isFailure(settled.value);
+        const error = failure ? Cause.squash(settled.value.cause) : undefined;
+        assert.equal(
+          Predicate.hasProperty(error, "runtimeLost") && error.runtimeLost === true,
+          hungMethod === "config/read",
+          "only a turn whose prompt was not sent may start again",
+        );
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
+
+  it.effect("keeps a throttled app-server and its threads until it answers", () => {
+    const memory = { used: 0.9, stalled: true };
+    return Effect.gen(function* () {
+      const sent = yield* Deferred.make<void>();
+      const thaw = yield* Deferred.make<void>();
+      let configReadCount = 0;
+      const { harness, thread } = yield* openCodexHarness({
+        scenario: "throttled-config-read",
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) =>
+            method === "config/read" && ++configReadCount >= 2
+              ? Deferred.succeed(sent, undefined).pipe(
+                  Effect.andThen(Deferred.await(thaw)),
+                  Effect.andThen(fallback()),
+                )
+              : fallback(),
+        },
+      });
+      const start = yield* thread
+        .startTurn("Hello")
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(sent);
+      yield* TestClock.adjust("5 minutes");
+      memory.stalled = false;
+      // Past the check that sees the stall end: the app-server still gets time to answer.
+      yield* TestClock.adjust("45 seconds");
+      yield* Deferred.succeed(thaw, undefined);
+      assert.isTrue(Exit.isSuccess(yield* Fiber.join(start)));
+      yield* harness.ensureThread({ threadId: ThreadId.make("thread-after-thaw") });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layerAdapterTest),
+      Effect.provideService(AgentMemoryReader, () => Effect.sync(() => ({ ...memory }))),
+    );
+  });
 });
 
 describe("CodexAdapter model, approvals, MCP & steering", () => {

@@ -20,6 +20,7 @@ import {
   CliArgsString,
   ForwardCompatibleOptional,
   OmittedWhenNull,
+  PositiveInt,
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
@@ -1505,6 +1506,14 @@ export const ServerSettings = Schema.Struct({
   continueThreadsAfterServerUpdate: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
   ),
+  /**
+   * Codex threads share one app-server and its memory. New turns past these limits wait in order;
+   * `startsAtOnce` counts turns Codex has not taken yet, `activeTurns` those it is working on.
+   */
+  codexStartLimits: Schema.Struct({
+    startsAtOnce: PositiveInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(4))),
+    activeTurns: PositiveInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(30))),
+  }).pipe(Schema.withDecodingDefault(Effect.succeed({ startsAtOnce: 4, activeTurns: 30 }))),
   /** Holds an OS sleep inhibitor while any run is active; closing a laptop lid still sleeps it. */
   keepAwakeWhileAgentsWork: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** New T3 Connect device keys wait for approval from someone already trusted here. */

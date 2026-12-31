@@ -464,6 +464,8 @@ export class ProviderAdapterTurnStartError extends Schema.TaggedError<ProviderAd
     cause: Schema.optional(Schema.Defect()),
     /** The agent received no part of the turn, so context staged for it is still unsent. */
     refusedBeforePrompt: Schema.optional(Schema.Boolean),
+    /** The agent process ended or stopped answering, so the next start gets a new one. */
+    runtimeLost: Schema.optional(Schema.Boolean),
   },
 ) {
   override get message(): string {

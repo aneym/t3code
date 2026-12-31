@@ -149,6 +149,10 @@ function providerStartingPhase(phase: string | undefined, provider: string) {
       return msg`Resuming ${{ provider }} session`;
     case "connecting":
       return msg`Connecting to ${{ provider }}`;
+    case "waiting":
+      return msg`Waiting to start: ${{ provider }} is busy on this machine`;
+    case "retrying":
+      return msg`${{ provider }} did not respond. Trying again soon`;
     default:
       return msg`Starting ${{ provider }}`;
   }
@@ -229,7 +233,13 @@ function summarizeThreadRun(
   const session = projection.providerSessions.findLast(
     (candidate) => candidate.providerInstanceId === run.providerInstanceId,
   );
-  const phase = startupPhaseFor(projection, session);
+  const waiting = run.status === "starting" ? run.startWait : undefined;
+  const phase =
+    waiting === undefined || waiting.ended === true
+      ? startupPhaseFor(projection, session)
+      : waiting.retries > 0
+        ? "retrying"
+        : "waiting";
   return {
     runId: run.id,
     status: run.status,

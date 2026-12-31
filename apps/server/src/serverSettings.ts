@@ -3,6 +3,7 @@ import {
   type McpServerName,
   type McpServerProjectOverride,
   ModelSelection,
+  PositiveInt,
   ProjectId,
   ProjectScript,
   PROVIDER_DISPLAY_NAMES,
@@ -618,6 +619,28 @@ function readInstanceBinaryPaths(file: unknown): unknown {
   return { ...file, providerInstances };
 }
 
+const isPositiveInt = Schema.is(PositiveInt);
+
+/** The names of the Codex start limits that `readCodexStartLimits` ignores. */
+function ignoredCodexStartLimits(file: unknown): ReadonlyArray<string> {
+  if (!Predicate.isObject(file) || file.codexStartLimits === undefined) return [];
+  const limits = file.codexStartLimits;
+  if (!Predicate.isObject(limits)) return ["codexStartLimits"];
+  return ["startsAtOnce", "activeTurns"].flatMap((name) =>
+    limits[name] === undefined || isPositiveInt(limits[name]) ? [] : [`codexStartLimits.${name}`],
+  );
+}
+
+/** Edited by hand only, so a mistyped limit falls back to its default instead of resetting every setting. */
+function readCodexStartLimits(file: unknown): unknown {
+  if (!Predicate.isObject(file) || file.codexStartLimits === undefined) return file;
+  const limits = Predicate.isObject(file.codexStartLimits) ? file.codexStartLimits : {};
+  const codexStartLimits = Object.fromEntries(
+    Object.entries(limits).filter(([, limit]) => isPositiveInt(limit)),
+  );
+  return { ...file, codexStartLimits };
+}
+
 /**
  * A settings file as the server reads it: its settings, or the defaults when the file or its
  * legacy fields are rejected, with the cause. Pure, so the CLI reads files as the server does.
@@ -630,7 +653,9 @@ function decodeSettingsFile(
   const decoded = Exit.isFailure(parsed)
     ? parsed
     : decodePersistedServerSettingsExit(
-        managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(parsed.value))),
+        managed.withDefaults(
+          readCodexStartLimits(readInstanceBinaryPaths(readMcpServerSnippets(parsed.value))),
+        ),
       );
   const legacy = decodeLegacyProviderSettingsJsonExit(raw);
   const failure = Exit.isFailure(decoded)
@@ -654,7 +679,12 @@ function decodeSettingsFile(
           sidebarAutoSettleOnMerge: false,
           promptSuggestionsEnabled: false,
         };
-  return { settings, legacy: Exit.isSuccess(legacy) ? legacy.value : undefined, failure };
+  return {
+    settings,
+    legacy: Exit.isSuccess(legacy) ? legacy.value : undefined,
+    failure,
+    ignored: Exit.isSuccess(parsed) ? ignoredCodexStartLimits(parsed.value) : [],
+  };
 }
 
 const LEGACY_BITBUCKET_SECRET_NAMES: Readonly<Record<string, string>> = {
@@ -1082,6 +1112,10 @@ const make = Effect.gen(function* () {
         legacySourceControl = { bitbucket: file.legacy.bitbucket, github: file.legacy.github };
       }
       settings = file.settings;
+      if (file.ignored.length > 0)
+        yield* Effect.logWarning("ignoring invalid values in settings.json, using their defaults", {
+          settings: file.ignored,
+        });
       if (file.failure !== undefined) {
         parseFailure = Option.some(Cause.squash(file.failure));
         yield* Effect.logWarning("failed to parse settings.json, using defaults", {
