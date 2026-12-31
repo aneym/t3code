@@ -138,7 +138,7 @@ const readClaudeCancelledSubagentResumeTranscript = Effect.fn(
             message: {
               ...frame.message.message,
               content: [
-                "Note: the T3 server restarted, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:",
+                "Note: the T3 server restarted, and T3 lost contact with the following background work. Check its status before continuing. Check what your last command actually did and whether it is still running before repeating it. Never repeat an irreversible action automatically. If you cannot verify the outcome, ask before retrying.",
                 "- subagent: Audit src/math.ts (id a44c0ed810da9e4f3; resume it with SendMessage to 'a44c0ed810da9e4f3')",
                 "",
                 "User message:",

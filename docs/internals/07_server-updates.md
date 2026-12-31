@@ -51,6 +51,6 @@ backend.
 - On startup, retire effects tied to the lost process before admitting new work.
 - Persist restart-continuation intent in the durable outbox and wait for activation before running
   it so slow providers never delay readiness or the launcher's commit boundary.
-- Cap consecutive crash recoveries per unfinished turn so a crashing turn cannot loop forever.
+- Count automatic recoveries through the persisted run links so clean restarts and crashes share the same two-attempt limit.
 - Never auto-continue a turn that is archived, settled, snoozed, user-stopped, or waiting on a
   blocking user action (approval, question, or secret).

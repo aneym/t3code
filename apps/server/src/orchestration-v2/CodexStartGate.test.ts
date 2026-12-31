@@ -89,6 +89,7 @@ const makeServer = Effect.fnUntraced(function* (
       readonly parent?: string;
       readonly sender?: string;
       readonly instanceId?: ProviderInstanceId;
+      readonly continuation?: boolean;
     } = {},
   ) {
     const now = yield* DateTime.now;
@@ -134,6 +135,7 @@ const makeServer = Effect.fnUntraced(function* (
             userMessageId: messageId,
             activeAttemptId: RunAttemptId.make(`attempt:${name}`),
             providerInstanceId: options.instanceId ?? TEST_PROVIDER_INSTANCE_ID,
+            ...(options.continuation && { restartContinuationOfRunId: runIdOf("source") }),
           }),
         ),
       ],
@@ -302,6 +304,22 @@ test(
       }
       assert.deepEqual(server.executed, burst);
       assert.isAtMost(server.mostStarting(), 3);
+    }),
+  ),
+);
+
+test(
+  "restart continuations share start slots across providers while ordinary Claude turns bypass them",
+  isolated(
+    Effect.gen(function* () {
+      const server = yield* makeServer({ startsAtOnce: 1, activeTurns: 30 });
+      yield* server.add("codex", { continuation: true });
+      yield* server.add("restarting", { instanceId: claude, continuation: true });
+      yield* server.add("ordinary", { instanceId: claude });
+      yield* TestClock.adjust("2 seconds");
+      assert.deepEqual(server.executed, ["codex", "ordinary"]);
+      yield* TestClock.adjust("12 seconds");
+      assert.deepEqual(server.executed, ["codex", "ordinary", "restarting"]);
     }),
   ),
 );

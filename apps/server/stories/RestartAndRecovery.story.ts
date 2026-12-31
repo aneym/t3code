@@ -84,28 +84,22 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
     },
   );
 
-  it.effect(
-    "continues a cut run ahead of queued follow-ups, leaving queued follow-ups held",
-    () => {
-      const t1 = Thread.ref("restart-queued");
-      return autoContinueStory(
-        Story.runningTurn(t1, "first task"),
-        Story.when(Thread.queue(t1, "queued follow-up")),
-        Story.runs(t1, ["running", "queued"]),
-
-        // Restart cancels run 1 and runs continuation FIRST while keeping the queued follow-up held.
-        Story.reconcile("startup"),
-        Story.turnStarts(t1),
-        Story.emit(Provider.turnCompleted(t1)),
-
-        Story.projection(t1, (p) => {
-          const queued = p.runs.find((r) => r.status === "queued");
-          assert.isDefined(queued);
-          assert.isTrue(queued.queueHeld);
-        }),
-      );
-    },
-  );
+  it.effect("continues a cut run before delivering each queued follow-up once in order", () => {
+    const t1 = Thread.ref("restart-queued");
+    return autoContinueStory(
+      Story.runningTurn(t1, "first task"),
+      Story.when(Thread.queue(t1, "first follow-up"), Thread.queue(t1, "second follow-up")),
+      Story.runs(t1, ["running", "queued", "queued"]),
+      Story.reconcile("startup"),
+      Story.turnStarts(t1),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, "first follow-up"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, "second follow-up"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["cancelled", "completed", "completed", "completed"]),
+    );
+  });
 
   it.effect("does not continue a run the user already asked to stop before the restart", () => {
     const t1 = Thread.ref("restart-after-stop");
@@ -123,30 +117,33 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
     );
   });
 
-  it.effect(
-    "stops auto-continuing after 3 consecutive process losses even across 22+ minutes",
-    () => {
-      const t1 = Thread.ref("restart-process-loss-cap");
-      return autoContinueStory(
-        Story.runningTurn(t1, "long running job"),
+  it.effect("reports the restart limit after two continuations even across long gaps", () => {
+    const t1 = Thread.ref("restart-process-loss-cap");
+    return autoContinueStory(
+      Story.runningTurn(t1, "long running job"),
 
-        Story.advance("8 minutes"),
-        Story.reconcile("startup"),
-        Story.turnStarts(t1),
-        Story.advance("8 minutes"),
-        Story.reconcile("startup"),
-        Story.turnStarts(t1),
-        Story.advance("8 minutes"),
-        Story.reconcile("startup"),
-        Story.turnStarts(t1),
-
-        // The 4th process loss exceeds the continuation cap even outside the 5m loop window.
-        Story.advance("8 minutes"),
-        Story.reconcile("startup"),
-        Story.runs(t1, ["cancelled", "cancelled", "cancelled", "cancelled"]),
-      );
-    },
-  );
+      Story.advance("8 minutes"),
+      Story.reconcile("startup"),
+      Story.turnStarts(t1),
+      Story.advance("8 minutes"),
+      Story.reconcile("startup"),
+      Story.turnStarts(t1),
+      Story.advance("8 minutes"),
+      Story.reconcile("startup"),
+      Story.runs(t1, ["cancelled", "cancelled", "cancelled"]),
+      Story.projection(t1, (p) => {
+        const last = p.runs.at(-1);
+        assert.isTrue(
+          p.turnItems.some(
+            (item) =>
+              item.type === "system_notice" &&
+              item.runId === last?.id &&
+              /limit/i.test(item.title ?? ""),
+          ),
+        );
+      }),
+    );
+  });
 });
 
 describe("Spec: Provider Runtime Recovery", () => {

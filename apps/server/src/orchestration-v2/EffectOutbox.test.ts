@@ -1197,7 +1197,6 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
         assert.deepEqual(effects[0]?.request, {
           type: "provider-runtime.continue",
           sourceRunId: runId,
-          processLossCount: 0,
         });
         yield* outbox.cancelUnsettled({
           threadId,

@@ -3856,17 +3856,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (retry === undefined) return false;
     const { run, delayMs } = retry;
     const commandId = CommandId.make(`command:restart-continuation-retry:${run.id}`);
-    // A start retry is not a crash: carry the crash budget forward unchanged.
-    const previous =
-      run.restartContinuationOfRunId === undefined
-        ? undefined
-        : Option.getOrUndefined(
-            yield* effectOutbox.get(
-              `effect:restart-continuation:${run.restartContinuationOfRunId}`,
-            ),
-          )?.request;
-    const processLossCount =
-      previous?.type === "provider-runtime.continue" ? previous.processLossCount : undefined;
     yield* writeSystemEvents(
       [],
       [
@@ -3877,7 +3866,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           request: {
             type: "provider-runtime.continue",
             sourceRunId: run.id,
-            ...(processLossCount === undefined ? {} : { processLossCount }),
           },
           availableAt: DateTime.add(yield* DateTime.now, { milliseconds: delayMs }),
         },
@@ -8508,6 +8496,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
         return;
       }
+      if (
+        source.restartContinuationOfRunId !== undefined &&
+        projection.runs.some(
+          (run) =>
+            run.id === source.restartContinuationOfRunId &&
+            run.restartContinuationOfRunId !== undefined,
+        )
+      ) {
+        const now = yield* DateTime.now;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "turn-item.updated",
+          threadId: source.threadId,
+          runId: source.id,
+          ...(source.rootNodeId === null ? {} : { nodeId: source.rootNodeId }),
+          providerInstanceId: source.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: idAllocator.derive.runSignalTurnItem({ runId: source.id, signal: "restart-limit" }),
+            threadId: source.threadId,
+            runId: source.id,
+            nodeId: source.rootNodeId,
+            providerThreadId: source.providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: yield* nextTurnItemOrdinal(projection),
+            status: "completed",
+            title: "Automatic restart limit reached",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "system_notice",
+            message:
+              "T3 Code already tried to resume this turn twice. Check the last command’s result and send a message to continue.",
+          },
+        });
+        return;
+      }
     }
 
     // The service checked eligibility on an earlier snapshot. Recheck it here so a Snooze, Settle,
@@ -9248,9 +9277,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.createdBy === "user" &&
       (command.creationSource === "web" || command.creationSource === "mobile") &&
       command.scheduledTaskId === undefined;
+    const restartSource =
+      command.creationSource === "server" ? command.restartContinuationOfRunId : undefined;
     const heldRunsToRelease =
-      sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
-        ? projection.runs.filter((run) => run.status === "queued" && run.queueHeld === true)
+      (sentByUserFromClient || restartSource !== undefined) &&
+      startsOrQueuesRun &&
+      !worktreeSetupUnresolved
+        ? projection.runs.filter(
+            (run) =>
+              run.status === "queued" &&
+              run.queueHeld === true &&
+              (sentByUserFromClient || run.queueHeldForRunId === restartSource),
+          )
         : [];
     const releasedAt = yield* DateTime.now;
     for (const held of heldRunsToRelease) {

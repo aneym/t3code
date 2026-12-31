@@ -24,7 +24,8 @@ In the desktop app, change **Settings → About → Update track** to switch con
 **Settings → Maintenance → Continue threads after restarts** is enabled by default. After an update, crash, or reboot (once T3 Code starts again), supported active threads automatically resume—and threads waiting on subagents or monitors are woken and notified that background work stopped.
 
 - Threads waiting for your approval/answer/secret—or archived, snoozed, or settled—are not auto-resumed.
-- After 3 consecutive crash recoveries of an unfinished turn, the thread waits for your next message.
+- T3 Code tries to resume an interrupted turn up to twice. If it gets interrupted again, a notice in the thread asks you to check the last command and send a message to continue.
+- T3 Code sends the agent a restart notice and asks it to check the last command before retrying. It never replays tool calls. An interrupted command may have already taken effect.
 - Updating from V1? Read [Threads from older T3 Code versions](./thread-migration.md).
 
 ## Update a connected server manually

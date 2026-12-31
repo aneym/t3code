@@ -32,15 +32,10 @@ import {
   cancelledBeforeStart,
   isRestartNoteSource,
   neverStarted,
+  RESTART_ACTION_GUIDANCE,
   restartCancelledBackgroundWorkNote,
   restartContinuationNote,
 } from "./RestartBackgroundNote.ts";
-
-const CONTINUE_PROMPT =
-  "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
-
-const MAX_CONTINUATION_CHAIN = 3;
-const CONTINUATION_LOOP_WINDOW_MS = 5 * 60 * 1_000;
 
 function restartContinuationBlockReason(
   projection: Pick<
@@ -249,7 +244,6 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
   function* (input: {
     readonly threadId: ThreadId;
     readonly sourceRunId: RunId;
-    readonly processLossCount?: number;
     readonly cause?: BackgroundWorkLossCause;
   }) {
     const ids = { threadId: input.threadId, sourceRunId: input.sourceRunId };
@@ -298,29 +292,6 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       return yield* skip("newer-run");
     if (projection.thread.providerInstanceId !== source.providerInstanceId)
       return yield* skip("provider-changed");
-    // A turn that keeps crashing the server would otherwise restart it forever.
-    let chainLength = 0;
-    const loopWindowStart =
-      DateTime.toEpochMillis(source.completedAt ?? source.requestedAt) -
-      CONTINUATION_LOOP_WINDOW_MS;
-    for (
-      let run: OrchestrationV2Run | undefined = source;
-      run?.restartContinuationOfRunId !== undefined && chainLength < MAX_CONTINUATION_CHAIN;
-      run = projection.runs.find((candidate) => candidate.id === run?.restartContinuationOfRunId)
-    ) {
-      if (DateTime.toEpochMillis(run.requestedAt) < loopWindowStart) break;
-      chainLength += 1;
-    }
-    if (
-      input.processLossCount === undefined
-        ? chainLength >= MAX_CONTINUATION_CHAIN
-        : input.processLossCount > MAX_CONTINUATION_CHAIN
-    ) {
-      return yield* Effect.logWarning("orchestration-v2.restart-continuation.skipped", {
-        ...ids,
-        reason: "restart-limit",
-      });
-    }
     if (yield* restartStopRequested(threads.getThreadRecords, projection.thread, source))
       return yield* skip("stop-requested");
     const sourceMessage = (yield* threads.getThreadRecords(input.threadId, ["messages"], {
@@ -339,11 +310,8 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         ? undefined
         : restartCancelledBackgroundWorkNote(note.work, input.cause);
     const text =
-      noteText === undefined
-        ? CONTINUE_PROMPT
-        : note.settled
-          ? noteText
-          : `${noteText}\n\n${CONTINUE_PROMPT}`;
+      noteText ??
+      `The T3 server restarted and interrupted your turn. Continue where you left off. ${RESTART_ACTION_GUIDANCE}`;
     yield* threads
       .dispatch({
         type: "message.dispatch",

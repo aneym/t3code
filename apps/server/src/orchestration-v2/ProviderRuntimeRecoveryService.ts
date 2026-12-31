@@ -595,6 +595,11 @@ export const make = Effect.gen(function* () {
         });
       }
       runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
+      const interrupted = continueAfterRestart
+        ? runs.find(
+            (run) => run.status === "running" || run.restartContinuationOfRunId !== undefined,
+          )
+        : undefined;
       const heldRuns = [
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
@@ -604,7 +609,8 @@ export const make = Effect.gen(function* () {
           runs.push(run);
           continue;
         }
-        if (run.queueHeld === true && retryableRuns.length === 0) continue;
+        if (retryableRuns.length === 0 && (run.queueHeld === true || resentRuns.length > 0))
+          continue;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -616,6 +622,9 @@ export const make = Effect.gen(function* () {
             ...withoutStartWait(run),
             status: "queued",
             queueHeld: true,
+            ...(interrupted && run.status === "queued" && !run.queueHeld
+              ? { queueHeldForRunId: interrupted.id }
+              : {}),
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });
@@ -1029,28 +1038,6 @@ export const make = Effect.gen(function* () {
               now,
             )
           : undefined;
-      let processLossCount = 1;
-      // Normal upgrades must not exhaust an unfinished turn's crash allowance.
-      if (
-        continuationRun?.restartContinuationOfRunId !== undefined &&
-        continuationRun.status !== "completed" &&
-        continuationRun.status !== "waiting"
-      ) {
-        const previous = yield* outbox
-          .get(`effect:restart-continuation:${continuationRun.restartContinuationOfRunId}`)
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderRuntimeRecoveryError({
-                  operation: "reconcile",
-                  threadId: projection.thread.id,
-                  cause,
-                }),
-            ),
-          );
-        if (Option.isSome(previous) && previous.value.request.type === "provider-runtime.continue")
-          processLossCount += previous.value.request.processLossCount ?? 0;
-      }
       const effects: Array<EffectOutbox.PendingOrchestrationEffectV2> = continuationRun
         ? [
             {
@@ -1060,7 +1047,6 @@ export const make = Effect.gen(function* () {
               request: {
                 type: "provider-runtime.continue",
                 sourceRunId: continuationRun.id,
-                processLossCount,
               },
             },
           ]
@@ -1281,7 +1267,6 @@ export const make = Effect.gen(function* () {
                 request: {
                   type: "provider-runtime.continue",
                   sourceRunId: run.id,
-                  processLossCount: 0,
                 },
               },
             ],

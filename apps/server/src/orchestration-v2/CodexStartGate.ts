@@ -64,7 +64,9 @@ export class CodexStartGate extends Context.Service<
      * until the scope closes.
      */
     readonly claim: <E>(
-      claim: (heldInstances: ReadonlyArray<ProviderInstanceId>) => Effect.Effect<Claimed, E>,
+      claim: (
+        heldInstances: ReadonlyArray<ProviderInstanceId> | undefined,
+      ) => Effect.Effect<Claimed, E>,
     ) => Effect.Effect<Claimed, E, Scope.Scope>;
     /**
      * Ends the waiting mark of a claimed start. The start must not run when this fails: a restart
@@ -177,7 +179,8 @@ const make = Effect.gen(function* () {
       FROM orchestration_v2_effect_outbox e
       JOIN orchestration_v2_projection_runs r ON r.run_id = json_extract(e.payload_json, '$.runId')
       WHERE e.status = 'pending' AND e.effect_type = 'provider-turn.start'
-        AND r.provider_instance_id IN ${sql.in(codex)}
+        AND (r.provider_instance_id IN ${sql.in(codex)}
+          OR json_extract(r.payload_json, '$.restartContinuationOfRunId') IS NOT NULL)
       ORDER BY e.available_at, e.created_at, e.effect_id
     `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
 
@@ -207,6 +210,7 @@ const make = Effect.gen(function* () {
     memoryFullSince = full ? (memoryFullSince ?? now) : undefined;
     const { codexStartLimits: limits } = yield* settings.getSettings;
     if (starting.size >= limits.startsAtOnce) return false;
+    if (codex.length === 0) return true;
     const active = yield* activeTurns(codex);
     if (active >= limits.activeTurns) return false;
     // With no turn left to free memory, waiting would never end.
@@ -254,14 +258,13 @@ const make = Effect.gen(function* () {
 
   const claim: CodexStartGate["Service"]["claim"] = Effect.fnUntraced(function* (run) {
     const codex = yield* instances;
-    if (codex.length === 0) return yield* run([]);
     return yield* lock.withPermits(1)(
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const pending = yield* pendingStarts(codex).pipe(Effect.orElseSucceed(() => []));
           const open = pending.length > 0 && (yield* restore(openOrUnknown(codex)));
           if (pending.length > 0) yield* Queue.offer(wake, undefined);
-          const claimed = yield* restore(run(open ? [] : codex));
+          const claimed = yield* restore(run(open ? undefined : codex));
           if (
             !open ||
             Option.isNone(claimed) ||
@@ -269,15 +272,18 @@ const make = Effect.gen(function* () {
           )
             return claimed;
           const { id, threadId, request } = claimed.value;
-          const isCodex =
+          const gated =
             pending.some((start) => start.run_id === request.runId) ||
             (yield* projections.getRun(threadId, request.runId).pipe(
               Effect.map(
-                (found) => found !== undefined && codex.includes(found.providerInstanceId),
+                (found) =>
+                  found !== undefined &&
+                  (codex.includes(found.providerInstanceId) ||
+                    found.restartContinuationOfRunId !== undefined),
               ),
               Effect.orElseSucceed(() => true),
             ));
-          if (!isCodex) return claimed;
+          if (!gated) return claimed;
           starting.set(id, { runId: request.runId, until: Infinity });
           yield* Effect.addFinalizer(() =>
             Effect.gen(function* () {
@@ -297,7 +303,7 @@ const make = Effect.gen(function* () {
     // Under the lock, so a start claimed meanwhile is not marked as waiting again.
     return yield* lock.withPermits(1)(
       Effect.gen(function* () {
-        const pending = codex.length === 0 ? [] : yield* pendingStarts(codex);
+        const pending = yield* pendingStarts(codex);
         if (pending.length === 0) {
           memoryFullSince = undefined;
           return false;
