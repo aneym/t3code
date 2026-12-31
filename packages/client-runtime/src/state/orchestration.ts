@@ -7,6 +7,7 @@ import {
   type OrchestrationV2ThreadLinkMetadata,
   type OrchestrationGetTurnDiffResult,
   type OrchestrationV2GetTurnItemInput,
+  type OrchestrationV2SearchThreadResult,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -16,8 +17,10 @@ import type { HttpClient } from "effect/http";
 import { Atom } from "effect/reactivity";
 
 import {
+  agentMentionItemId,
+  agentMentionOfItem,
   agentMentionSignature,
-  agentMentionThread,
+  nextAgentMentionIndex,
   type AgentMentionThread,
 } from "./agentMentions.ts";
 import {
@@ -41,6 +44,9 @@ import * as ManagedRelayDpopSigner from "../relay/managedRelay.ts";
 import { EnvironmentRpcUnavailableError, request } from "../rpc/client.ts";
 import type { EnvironmentShellState } from "./shell.ts";
 import { fetchEnvironmentThreadTranscript } from "./threadTranscriptHttp.ts";
+
+/** 17 messages a page. */
+const AGENT_MENTION_PAGE_LIMIT = 8;
 
 export function createOrchestrationEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | HttpClient.HttpClient | R, E>,
@@ -243,7 +249,8 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       staleTimeMs: 0,
       idleTtlMs: 0,
     }),
-    // Search returns one message per thread, so each thread's messages are read once per change.
+    // Search names one message per thread, whoever wrote it, so each thread's own hits are read
+    // too: once each, and only when the search says they changed.
     agentMentions: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:agent-mentions",
       staleTimeMs: 0,
@@ -257,17 +264,56 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
         const { matches } = yield* request(ORCHESTRATION_V2_WS_METHODS.searchThreads, input);
         const before = Option.getOrElse(previous, () => []);
         const beforeById = new Map(before.map((thread) => [thread.threadId, thread]));
+        const readThread = Effect.fn("orchestration.agentMentions.thread")(function* (
+          match: (typeof matches)[number],
+          kept: AgentMentionThread | undefined,
+        ) {
+          const pages: OrchestrationV2SearchThreadResult[] = [];
+          let index: number | null = Number.MAX_SAFE_INTEGER;
+          while (index !== null && pages.length < AGENT_MENTION_PAGE_LIMIT) {
+            pages.push(
+              yield* request(ORCHESTRATION_V2_WS_METHODS.searchThread, {
+                threadId: match.threadId,
+                query: input.query,
+                index,
+              }),
+            );
+            index = nextAgentMentionIndex(pages);
+          }
+          const entryIds = new Set(
+            pages.flatMap((page) => (page.navigation ?? []).map((entry) => entry.entryId)),
+          );
+          let streaming = false;
+          const entries = yield* Effect.forEach(
+            entryIds,
+            Effect.fnUntraced(function* (entryId) {
+              const known = kept?.streaming === false ? kept.entries.get(entryId) : undefined;
+              if (known !== undefined) return [entryId, known] as const;
+              const itemId = agentMentionItemId(entryId);
+              if (itemId === null) return [entryId, null] as const;
+              const { item } = yield* request(ORCHESTRATION_V2_WS_METHODS.getTurnItem, {
+                threadId: match.threadId,
+                itemId,
+              });
+              if (item?.type === "assistant_message" && item.streaming) streaming = true;
+              return [entryId, agentMentionOfItem(match, item)] as const;
+            }),
+            { concurrency: 4 },
+          );
+          return {
+            threadId: match.threadId,
+            signature: agentMentionSignature(match),
+            entries: new Map(entries),
+            streaming,
+          } satisfies AgentMentionThread;
+        });
         const threads = yield* Effect.forEach(
           matches,
           (match) => {
             const kept = beforeById.get(match.threadId);
-            if (kept && !kept.streaming && kept.signature === agentMentionSignature(match)) {
-              return Effect.succeed(kept);
-            }
-            return request(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, {
-              threadId: match.threadId,
-              fields: ["messages"],
-            }).pipe(Effect.map(({ messages }) => agentMentionThread(match, messages)));
+            return kept && !kept.streaming && kept.signature === agentMentionSignature(match)
+              ? Effect.succeed(kept)
+              : readThread(match, kept);
           },
           { concurrency: 2 },
         );

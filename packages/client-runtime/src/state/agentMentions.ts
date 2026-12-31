@@ -2,10 +2,12 @@ import type {
   EnvironmentId,
   MessageId,
   OrchestrationThreadSearchMatch,
-  OrchestrationV2ConversationMessage,
+  OrchestrationV2SearchThreadResult,
+  OrchestrationV2TurnItem,
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import { TurnItemId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
 /** The person this build belongs to: agents write this to reach them. */
@@ -27,13 +29,14 @@ export interface EnvironmentAgentMention extends AgentMention {
   readonly environmentId: EnvironmentId;
 }
 
-/** One searched thread's mentions, kept until the search says the thread changed. */
+/** One searched thread, kept until the search says its hits changed. */
 export interface AgentMentionThread {
   readonly threadId: ThreadId;
   readonly signature: string;
-  /** A matching message was still being written, so its text must be read again. */
+  /** Each hit's mention by message, or null when no agent mentions the person there. */
+  readonly entries: ReadonlyMap<string, AgentMention | null>;
+  /** A hit was still being written, so the thread must be read again. */
   readonly streaming: boolean;
-  readonly mentions: ReadonlyArray<AgentMention>;
 }
 
 /** The text from the line that mentions the person, or null when only code or an address does. */
@@ -60,34 +63,47 @@ export function agentMentionSignature(
   return JSON.stringify([match.messageId, match.messageCreatedAt, match.hits]);
 }
 
-/** Every message an agent wrote that mentions the person; what people and other agents sent is left out. */
-export function agentMentionThread(
-  match: OrchestrationThreadSearchMatch,
-  messages: ReadonlyArray<
-    Pick<OrchestrationV2ConversationMessage, "id" | "role" | "text" | "streaming" | "createdAt">
-  >,
-): AgentMentionThread {
-  let streaming = false;
-  const mentions: AgentMention[] = [];
-  for (const message of messages) {
-    if (message.role !== "assistant") continue;
-    if (message.streaming) streaming = true;
-    const snippet = agentMentionSnippet(message.text);
-    if (snippet === null) continue;
-    mentions.push({
-      threadId: match.threadId,
-      projectId: match.projectId,
-      messageId: message.id,
-      createdAt: DateTime.formatIso(message.createdAt),
-      snippet,
-    });
-  }
+const PROVIDER_MESSAGE = /^message:(?=provider:)/;
+
+/**
+ * The turn item of an agent's message. Every adapter derives both ids from the same native item;
+ * messages from people and other agents have no such id.
+ */
+export function agentMentionItemId(entryId: string): TurnItemId | null {
+  return PROVIDER_MESSAGE.test(entryId)
+    ? TurnItemId.make(entryId.replace(PROVIDER_MESSAGE, "turn-item:"))
+    : null;
+}
+
+export function agentMentionOfItem(
+  thread: Pick<AgentMention, "threadId" | "projectId">,
+  item: OrchestrationV2TurnItem | null,
+): AgentMention | null {
+  if (item?.type !== "assistant_message") return null;
+  const snippet = agentMentionSnippet(item.text);
+  if (snippet === null) return null;
   return {
-    threadId: match.threadId,
-    signature: agentMentionSignature(match),
-    streaming,
-    mentions,
+    threadId: thread.threadId,
+    projectId: thread.projectId,
+    messageId: item.messageId,
+    createdAt: DateTime.formatIso(item.completedAt ?? item.startedAt ?? item.updatedAt),
+    snippet,
   };
+}
+
+/** The newest hit that `pages` leave out, or null once they cover the thread. A page names 17 messages at most. */
+export function nextAgentMentionIndex(
+  pages: ReadonlyArray<Pick<OrchestrationV2SearchThreadResult, "totalMatches" | "navigation">>,
+): number | null {
+  const ranges = pages
+    .flatMap((page) => page.navigation ?? [])
+    .sort((left, right) => right.startIndex - left.startIndex);
+  let index = (pages[0]?.totalMatches ?? 0) - 1;
+  for (const range of ranges) {
+    if (range.startIndex + range.count - 1 < index) break;
+    index = Math.min(index, range.startIndex - 1);
+  }
+  return index < 0 ? null : index;
 }
 
 /** Newest first across machines. */

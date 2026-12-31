@@ -121,10 +121,10 @@ export function SidebarMentions(props: {
   const { state, unread } = props;
   // Opening a mention reads it; its row stays under New until the tab closes, so no row moves
   // under the pointer.
-  const [heldThreadKeys, setHeldThreadKeys] = useState<ReadonlySet<string>>(new Set());
+  const [held, setHeld] = useState<ReadonlySet<string>>(new Set());
   const [openedMessageId, setOpenedMessageId] = useState<string | null>(null);
   const isNew = (mention: EnvironmentAgentMention) =>
-    unread.has(mention) || heldThreadKeys.has(mentionThreadKey(mention));
+    unread.has(mention) || held.has(mention.messageId);
   const fresh = state.mentions.filter(isNew);
   const earlier = state.mentions.filter((mention) => !isNew(mention));
 
@@ -134,10 +134,6 @@ export function SidebarMentions(props: {
     const project = props.projectByKey.get(`${mention.environmentId}:${mention.projectId}`);
     const isUnread = unread.has(mention);
     const isActive = openedMessageId === mention.messageId && props.routeThreadKey === threadKey;
-    const environment =
-      props.environmentLabelById.size > 1
-        ? props.environmentLabelById.get(mention.environmentId)
-        : undefined;
     return (
       <li key={`${mention.environmentId}:${mention.messageId}`}>
         <button
@@ -145,7 +141,10 @@ export function SidebarMentions(props: {
           data-agent-mention={mention.messageId}
           aria-current={isActive ? "true" : undefined}
           onClick={() => {
-            if (isUnread) setHeldThreadKeys((held) => new Set(held).add(threadKey));
+            // Opening reads the whole thread, so its other new mentions hold their place too.
+            const read = [...unread].filter((other) => mentionThreadKey(other) === threadKey);
+            if (read.length > 0)
+              setHeld((current) => new Set([...current, ...read.map((other) => other.messageId)]));
             setOpenedMessageId(mention.messageId);
             props.onOpen(mention);
           }}
@@ -169,9 +168,6 @@ export function SidebarMentions(props: {
               >
                 {thread?.title ?? project?.title ?? gt`Thread`}
               </span>
-              {environment ? (
-                <span className="max-w-20 shrink-0 truncate">{environment}</span>
-              ) : null}
               <span className="shrink-0 tabular-nums">
                 <RelativeTimeLabel timestamp={mention.createdAt} />
               </span>
@@ -213,7 +209,7 @@ export function SidebarMentions(props: {
       id={SIDEBAR_MENTIONS_PANEL_ID}
       role="tabpanel"
       aria-label={gt`Mentions`}
-      className="flex flex-col gap-2"
+      className="flex flex-col gap-2 pt-1"
     >
       {failed.length > 0 ? (
         <p role="status" className="px-2 py-1 text-xs text-sidebar-muted-foreground">

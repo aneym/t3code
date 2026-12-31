@@ -32,7 +32,8 @@ const agentMentionsAtom = Atom.family((environmentIdsKey: string) =>
       if (AsyncResult.isFailure(result)) failedEnvironmentIds.push(environmentId);
       else if (threads === null) isLoading = true;
       for (const thread of threads ?? [])
-        for (const mention of thread.mentions) mentions.push({ ...mention, environmentId });
+        for (const mention of thread.entries.values())
+          if (mention !== null) mentions.push({ ...mention, environmentId });
     }
     return { mentions: sortAgentMentions(mentions), isLoading, failedEnvironmentIds };
   }).pipe(Atom.withLabel(`web:agent-mentions:${environmentIdsKey}`)),

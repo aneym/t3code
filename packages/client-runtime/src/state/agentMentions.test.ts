@@ -1,8 +1,11 @@
-import { MessageId, ProjectId, ThreadId } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import { expect, it } from "vite-plus/test";
 
-import { agentMentionSnippet, agentMentionThread, isAgentMentionUnread } from "./agentMentions.ts";
+import {
+  agentMentionItemId,
+  agentMentionSnippet,
+  isAgentMentionUnread,
+  nextAgentMentionIndex,
+} from "./agentMentions.ts";
 
 it.each([
   ["Done. @Alex please look.", "Done. @Alex please look."],
@@ -16,31 +19,27 @@ it.each([
   expect(agentMentionSnippet(text)).toBe(snippet);
 });
 
-it("lists every mention an agent wrote, also when a person's message is the search hit", () => {
-  const match = {
-    threadId: ThreadId.make("thread"),
-    projectId: ProjectId.make("project"),
-    messageId: MessageId.make("person"),
-    source: "user" as const,
-    snippet: "I saw the @Alex note",
-    messageCreatedAt: "2026-01-01T00:03:00.000Z",
-    hits: 3,
-  };
-  const message = (id: string, role: "user" | "assistant", text: string, streaming = false) => ({
-    id: MessageId.make(id),
-    role,
-    text,
-    streaming,
-    createdAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+it("names the item of an agent's message only", () => {
+  expect(agentMentionItemId("message:provider:claudeAgent:native-item:msg_1%3Atext%3A0")).toBe(
+    "turn-item:provider:claudeAgent:native-item:msg_1%3Atext%3A0",
+  );
+  expect(agentMentionItemId("message:mcp:1:thread-send:2")).toBeNull();
+  expect(agentMentionItemId("dc59710c-dd7c-430c-8308-b35bb59ae630")).toBeNull();
+});
+
+it("walks every hit of a thread that names 17 messages a page", () => {
+  const page = (...ranges: ReadonlyArray<readonly [number, number]>) => ({
+    totalMatches: 40,
+    navigation: ranges.map(([startIndex, count]) => ({
+      entryId: `message-${startIndex}`,
+      runId: null,
+      startIndex,
+      count,
+    })),
   });
-  const read = agentMentionThread(match, [
-    message("first", "assistant", "@Alex approve the plan?"),
-    message("person", "user", "I saw the @Alex note"),
-    message("second", "assistant", "@Alex it is live", true),
-    message("other", "assistant", "Nothing to see"),
-  ]);
-  expect(read.mentions.map((mention) => mention.messageId)).toEqual(["first", "second"]);
-  expect(read.streaming).toBe(true);
+  // A page wraps around, so the newest one also names the oldest messages.
+  expect(nextAgentMentionIndex([page([30, 5], [35, 5], [0, 2])])).toBe(29);
+  expect(nextAgentMentionIndex([page([30, 10], [0, 2]), page([2, 28])])).toBeNull();
 });
 
 it("reads a mention once its thread was opened after it", () => {
