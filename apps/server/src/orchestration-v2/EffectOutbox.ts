@@ -279,7 +279,7 @@ const isEffectOutboxError = Schema.is(EffectOutboxError);
 export interface ClaimOptions {
   readonly lane?: EffectLane;
   readonly delegateFilter?: "foreground" | readonly [string, string | null][] | undefined;
-  /** Leaves new turns of these provider instances in the outbox. */
+  /** When present, leave restart continuations and starts of these provider instances in the outbox. */
   readonly heldInstances?: ReadonlyArray<string> | undefined;
 }
 

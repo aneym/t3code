@@ -54,7 +54,7 @@ type Claimed = Option.Option<EffectOutbox.OrchestrationEffectV2>;
 /**
  * All Codex threads of a server share one app-server and one memory limit, so a burst of starts can
  * stall every one of them. Starts over the limit stay in the effect outbox: they keep their
- * order, hold no worker, and never delay a steer.
+ * order, hold no worker, and never delay a steer. Restart continuations share these slots across providers.
  */
 export class CodexStartGate extends Context.Service<
   CodexStartGate,

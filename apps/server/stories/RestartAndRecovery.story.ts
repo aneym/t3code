@@ -21,7 +21,7 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
 
         // Server restarts while turn is running -> old run is cancelled, continuation turn starts.
         Story.reconcile("startup"),
-        Story.turnStarts(t1),
+        Story.turnStarts(t1, /server restarted.*last command.*irreversible/i),
         Story.emit(Provider.turnCompleted(t1)),
 
         Story.runs(t1, ["cancelled", "completed"]),
@@ -105,14 +105,16 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
     const t1 = Thread.ref("restart-after-stop");
     return autoContinueStory(
       Story.runningTurn(t1, "stop me before restart"),
+      Story.when(Thread.queue(t1, "stay paused")),
       Story.when(Thread.stop(t1)),
       Story.call(Provider.interruptTurn, { threadId: t1 }),
 
       // Process dies while interruptTurn is in flight; startup recovery must NOT resume the stopped run.
       Story.reconcile("startup", { abortInFlightCalls: true }),
       Story.projection(t1, (p) => {
-        assert.equal(p.runs.length, 1);
+        assert.equal(p.runs.length, 2);
         assert.notEqual(p.runs[0]?.status, "running");
+        assert.isTrue(p.runs[1]?.queueHeld);
       }),
     );
   });
@@ -121,6 +123,7 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
     const t1 = Thread.ref("restart-process-loss-cap");
     return autoContinueStory(
       Story.runningTurn(t1, "long running job"),
+      Story.when(Thread.queue(t1, "wait for recovery")),
 
       Story.advance("8 minutes"),
       Story.reconcile("startup"),
@@ -130,7 +133,7 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
       Story.turnStarts(t1),
       Story.advance("8 minutes"),
       Story.reconcile("startup"),
-      Story.runs(t1, ["cancelled", "cancelled", "cancelled"]),
+      Story.runs(t1, ["cancelled", "queued:held", "cancelled", "cancelled"]),
       Story.projection(t1, (p) => {
         const last = p.runs.at(-1);
         assert.isTrue(

@@ -54,7 +54,7 @@ const nameOf = (effect: { readonly threadId: ThreadId }) => effect.threadId.slic
 /** A server whose agents take every turn at once and work until the test ends them. */
 const makeServer = Effect.fnUntraced(function* (
   limits: { readonly startsAtOnce: number; readonly activeTurns: number },
-  options: { readonly manual?: boolean } = {},
+  options: { readonly manual?: boolean; readonly claudeOnly?: boolean } = {},
 ) {
   const sink = yield* EventSink.EventSinkV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
@@ -187,7 +187,9 @@ const makeServer = Effect.fnUntraced(function* (
             return ProviderInstanceRegistry.ProviderInstanceRegistry.of({
               ...empty,
               listInstances: Effect.succeed([
-                { instanceId: TEST_PROVIDER_INSTANCE_ID, driverKind: "codex" },
+                ...(options.claudeOnly
+                  ? []
+                  : [{ instanceId: TEST_PROVIDER_INSTANCE_ID, driverKind: "codex" }]),
                 { instanceId: claude, driverKind: "claudeAgent" },
               ] as never),
             });
@@ -308,20 +310,25 @@ test(
   ),
 );
 
-test(
-  "restart continuations share start slots across providers while ordinary Claude turns bypass them",
-  isolated(
-    Effect.gen(function* () {
-      const server = yield* makeServer({ startsAtOnce: 1, activeTurns: 30 });
-      yield* server.add("codex", { continuation: true });
-      yield* server.add("restarting", { instanceId: claude, continuation: true });
-      yield* server.add("ordinary", { instanceId: claude });
-      yield* TestClock.adjust("2 seconds");
-      assert.deepEqual(server.executed, ["codex", "ordinary"]);
-      yield* TestClock.adjust("12 seconds");
-      assert.deepEqual(server.executed, ["codex", "ordinary", "restarting"]);
-    }),
-  ),
+it.effect.each(["Claude only", "mixed providers"] as const)(
+  "restart continuations share start slots and ordinary Claude turns bypass them (%s)",
+  (providers) =>
+    isolated(
+      Effect.gen(function* () {
+        const claudeOnly = providers === "Claude only";
+        const server = yield* makeServer({ startsAtOnce: 1, activeTurns: 30 }, { claudeOnly });
+        yield* server.add("first", {
+          continuation: true,
+          instanceId: claudeOnly ? claude : TEST_PROVIDER_INSTANCE_ID,
+        });
+        yield* server.add("restarting", { instanceId: claude, continuation: true });
+        yield* server.add("ordinary", { instanceId: claude });
+        yield* TestClock.adjust("2 seconds");
+        assert.deepEqual(server.executed, ["first", "ordinary"]);
+        yield* TestClock.adjust("12 seconds");
+        assert.deepEqual(server.executed, ["first", "ordinary", "restarting"]);
+      }),
+    ),
 );
 
 test(
