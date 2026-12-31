@@ -117,6 +117,17 @@ import { readLocalApi } from "../localApi";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import { splitPinnedAgents } from "./sidebar/agentChats";
+import {
+  SidebarMentions,
+  SidebarTabs,
+  useUnreadMentions,
+  type SidebarTab,
+} from "./sidebar/SidebarMentions";
+import { useAgentMentions } from "./sidebar/useAgentMentions";
+import {
+  AGENT_MENTION_QUERY,
+  type EnvironmentAgentMention,
+} from "@t3tools/client-runtime/state/agent-mentions";
 import { SidebarAgentIcon, SidebarAgentStrip } from "./sidebar/SidebarAgentStrip";
 import { SidebarFolderDrop } from "./sidebar/SidebarFolderDrop";
 import {
@@ -1247,12 +1258,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   });
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   const showRecentSearches = searchFocused && !isSearchingThreads && recentSearches.length > 0;
-  const showThreadList = !isSearchingThreads && !showRecentSearches;
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>("threads");
+  const showMentions = sidebarTab === "mentions";
+  const showThreadList = !showMentions && !isSearchingThreads && !showRecentSearches;
   const allThreads = useQuietThreadShells(isSearchingThreads);
   const threads =
     excludedEnvironmentIds.size === 0
       ? allThreads
       : allThreads.filter((thread) => !excludedEnvironmentIds.has(thread.environmentId));
+  const mentionThreadByKey = new Map(threads.map((thread) => [threadShellKey(thread), thread]));
+  const agentMentions = useAgentMentions(connectedEnvironmentIds);
+  const unreadMentions = useUnreadMentions(agentMentions.mentions, mentionThreadByKey);
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
   const [showAgentThreads, setShowAgentThreads] = useState(false);
   const [firstOpen] = useState(() => new Date().toISOString());
@@ -1717,6 +1733,27 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     });
   };
 
+  const markMentionThreadVisited = useMarkThreadVisited();
+  const openMention = (mention: EnvironmentAgentMention) => {
+    const ref = scopeThreadRef(mention.environmentId, mention.threadId);
+    void navigateToThread(ref);
+    openThreadFindOnQuery(scopedThreadKey(ref), {
+      query: AGENT_MENTION_QUERY,
+      start: { entryId: mention.messageId, occurrence: 0 },
+    });
+  };
+  // The list is newest first, so each thread's first mention is the one to mark it read up to.
+  const markMentionsRead = (mentions: ReadonlyArray<EnvironmentAgentMention>) => {
+    const marked = new Set<string>();
+    for (const mention of mentions) {
+      const ref = scopeThreadRef(mention.environmentId, mention.threadId);
+      const key = scopedThreadKey(ref);
+      if (marked.has(key)) continue;
+      marked.add(key);
+      markMentionThreadVisited(ref, mention.createdAt);
+    }
+  };
+
   const navigateToDraft = (draftId: DraftId, state?: HistoryState) => {
     clearSelection();
     if (isMobile) {
@@ -1911,6 +1948,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     doc.addEventListener("pointerdown", disarm, true);
   };
   const handleThreadClickStable = useStableCallback(handleThreadClick);
+  const openAgentIcon = useStableCallback((event: ReactMouseEvent, threadRef: ScopedThreadRef) => {
+    setSidebarTab("threads");
+    handleThreadClick(event, threadRef);
+  });
 
   // Snapshot navigation before partition mutation; background parks use a null plan.
   const planForwardNavigation = (
@@ -3804,69 +3845,92 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       wokeAt={threadWokeAt(thread, { now: snoozeNow })}
                       isActive={routeRowThreadKey === threadKey}
                       jumpLabel={showJumpHints ? (jumpLabelByKey.get(threadKey) ?? null) : null}
-                      onThreadClick={handleThreadClickStable}
+                      onThreadClick={openAgentIcon}
                       onContextMenu={handleThreadContextMenu}
                     />
                   ) : null;
                 })}
               </SidebarAgentStrip>
             ) : null}
-            <SidebarGroup
-              className="z-[1]"
-              onBlur={(event) => {
-                const next = event.relatedTarget;
-                if (
-                  next &&
-                  (event.currentTarget.contains(next) || next === clearSearchHistoryRef.current)
-                ) {
-                  return;
-                }
-                setSearchFocused(false);
-                if (showRecentSearches) setSearchHighlightKey(null);
+            <SidebarTabs
+              tab={sidebarTab}
+              unreadCount={unreadMentions.size}
+              onChange={(tab) => {
+                setSidebarTab(tab);
+                if (tab === "mentions") clearThreadSearch();
+                scrollSidebarToTop(sidebarContentRef.current);
               }}
-            >
-              <SidebarThreadHeader
-                showAgentThreads={showAgentThreads}
-                onToggleAgentThreads={() => setShowAgentThreads((show) => !show)}
-                hasProjects={projects.length > 0 || excludedIds.length > 0}
-                projectScope={
-                  <SidebarProjectScopeMenu
-                    environments={environments}
-                    excludedEnvironmentIds={excludedEnvironmentIds}
-                    onChangeEnvironmentFilter={changeEnvironmentFilter}
-                    scopeGroups={scopeGroups}
-                    scopedProjectGroups={scopedProjectGroups}
-                    projectScopeKeys={projectScopeKeys}
-                    showProjectEnvironments={showProjectEnvironments}
-                    primaryEnvironmentId={primaryEnvironmentId}
-                    environmentMachineById={environmentMachineById}
-                    keybindings={keybindings}
-                    onSetProjectScopeKeys={setProjectScopeKeys}
-                    onToggleProjectScopeKey={toggleProjectScopeKey}
-                    onOpenProjectSettings={openProjectSettings}
-                    onOpenAddProject={openAddProjectCommandPalette}
-                  />
-                }
-                onNewThread={handleNewThreadClick}
-                newThreadDisabled={projects.length === 0}
-                newThreadShortcutLabel={newThreadShortcutLabel}
-                newThreadInProjectShortcutLabel={newThreadInProjectShortcutLabel}
-                showNewThreadInProjectHint={!canReuseCurrentProject}
-                searchInputRef={threadSearchInputRef}
-                searchQuery={threadSearchQuery}
-                onSearchQueryChange={changeThreadSearch}
-                onSearchFocus={() => setSearchFocused(true)}
-                onSearchKeyDown={handleThreadSearchKeyDown}
-                isSearching={isSearchingThreads}
-                searchResultCount={searchResultKeys.length}
-                activeSearchResultIndex={activeSearchResultIndex}
-                onClearSearch={clearThreadSearch}
-              />
-            </SidebarGroup>
+            />
+            {showMentions ? null : (
+              <SidebarGroup
+                className="z-[1]"
+                onBlur={(event) => {
+                  const next = event.relatedTarget;
+                  if (
+                    next &&
+                    (event.currentTarget.contains(next) || next === clearSearchHistoryRef.current)
+                  ) {
+                    return;
+                  }
+                  setSearchFocused(false);
+                  if (showRecentSearches) setSearchHighlightKey(null);
+                }}
+              >
+                <SidebarThreadHeader
+                  showAgentThreads={showAgentThreads}
+                  onToggleAgentThreads={() => setShowAgentThreads((show) => !show)}
+                  hasProjects={projects.length > 0 || excludedIds.length > 0}
+                  projectScope={
+                    <SidebarProjectScopeMenu
+                      environments={environments}
+                      excludedEnvironmentIds={excludedEnvironmentIds}
+                      onChangeEnvironmentFilter={changeEnvironmentFilter}
+                      scopeGroups={scopeGroups}
+                      scopedProjectGroups={scopedProjectGroups}
+                      projectScopeKeys={projectScopeKeys}
+                      showProjectEnvironments={showProjectEnvironments}
+                      primaryEnvironmentId={primaryEnvironmentId}
+                      environmentMachineById={environmentMachineById}
+                      keybindings={keybindings}
+                      onSetProjectScopeKeys={setProjectScopeKeys}
+                      onToggleProjectScopeKey={toggleProjectScopeKey}
+                      onOpenProjectSettings={openProjectSettings}
+                      onOpenAddProject={openAddProjectCommandPalette}
+                    />
+                  }
+                  onNewThread={handleNewThreadClick}
+                  newThreadDisabled={projects.length === 0}
+                  newThreadShortcutLabel={newThreadShortcutLabel}
+                  newThreadInProjectShortcutLabel={newThreadInProjectShortcutLabel}
+                  showNewThreadInProjectHint={!canReuseCurrentProject}
+                  searchInputRef={threadSearchInputRef}
+                  searchQuery={threadSearchQuery}
+                  onSearchQueryChange={changeThreadSearch}
+                  onSearchFocus={() => setSearchFocused(true)}
+                  onSearchKeyDown={handleThreadSearchKeyDown}
+                  isSearching={isSearchingThreads}
+                  searchResultCount={searchResultKeys.length}
+                  activeSearchResultIndex={activeSearchResultIndex}
+                  onClearSearch={clearThreadSearch}
+                />
+              </SidebarGroup>
+            )}
           </>
         }
       >
         <SidebarGroup className="flex-1" role="presentation">
+          {showMentions ? (
+            <SidebarMentions
+              state={agentMentions}
+              unread={unreadMentions}
+              threadByKey={mentionThreadByKey}
+              projectByKey={projectByKey}
+              environmentLabelById={environmentLabelById}
+              routeThreadKey={routeThreadKey}
+              onOpen={openMention}
+              onMarkAllRead={markMentionsRead}
+            />
+          ) : null}
           {showRecentSearches ? (
             <>
               <ul

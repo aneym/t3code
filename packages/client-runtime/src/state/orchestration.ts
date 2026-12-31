@@ -16,6 +16,11 @@ import type { HttpClient } from "effect/http";
 import { Atom } from "effect/reactivity";
 
 import {
+  agentMentionSignature,
+  agentMentionThread,
+  type AgentMentionThread,
+} from "./agentMentions.ts";
+import {
   applyCommandOutputFrame,
   EMPTY_COMMAND_OUTPUT,
   type CommandOutputView,
@@ -237,6 +242,41 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       tag: ORCHESTRATION_V2_WS_METHODS.searchThreads,
       staleTimeMs: 0,
       idleTtlMs: 0,
+    }),
+    // Search returns one message per thread, so each thread's messages are read once per change.
+    agentMentions: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:orchestration:agent-mentions",
+      staleTimeMs: 0,
+      idleTtlMs: 5 * 60_000,
+      refreshIntervalMs: 30_000,
+      execute: Effect.fn("orchestration.agentMentions")(function* (
+        input: { readonly query: string },
+        _emit: (value: ReadonlyArray<AgentMentionThread>) => Effect.Effect<void>,
+        previous: Option.Option<ReadonlyArray<AgentMentionThread>>,
+      ) {
+        const { matches } = yield* request(ORCHESTRATION_V2_WS_METHODS.searchThreads, input);
+        const before = Option.getOrElse(previous, () => []);
+        const beforeById = new Map(before.map((thread) => [thread.threadId, thread]));
+        const threads = yield* Effect.forEach(
+          matches,
+          (match) => {
+            const kept = beforeById.get(match.threadId);
+            if (kept && !kept.streaming && kept.signature === agentMentionSignature(match)) {
+              return Effect.succeed(kept);
+            }
+            return request(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, {
+              threadId: match.threadId,
+              fields: ["messages"],
+            }).pipe(Effect.map(({ messages }) => agentMentionThread(match, messages)));
+          },
+          { concurrency: 2 },
+        );
+        // The same answer keeps its identity, so a quiet poll renders nothing.
+        return threads.length === before.length &&
+          threads.every((thread, i) => thread === before[i])
+          ? before
+          : threads;
+      }),
     }),
     archivedShellSnapshot: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:archived-shell-snapshot",

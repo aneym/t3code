@@ -28,12 +28,12 @@ const chat = (id: string, projectTitle: string, title: string): EnvironmentThrea
     title,
   });
 
-it("makes only an agent's own named chat an icon", () => {
+it("makes only the chat named after its agent or project an icon", () => {
   const projects = [
     project("Bot", "/home/me/.rails/agents/bot"),
     project("Glovie", "C:\\agents\\glovie\\"),
     project("app", "/home/me/work/app"),
-    project("tool", "/home/me/agents/bot/code/tool"),
+    project("AOS", "/home/me/work/aos"),
   ];
   const { agents, rows } = splitPinnedAgents(
     [
@@ -42,13 +42,14 @@ it("makes only an agent's own named chat an icon", () => {
       chat("bot", "Bot", "Bot"),
       chat("second", "Bot", "Bot"),
       chat("app", "app", "app"),
-      chat("nested", "tool", "tool"),
+      chat("aos-work", "AOS", "Ask the AOS coordinator"),
+      chat("aos", "AOS", "AOS coordinator"),
       chat("unloaded", "missing", "missing"),
     ],
     new Map(projects.map((item) => [`${environmentId}:${item.id}`, item])),
     null,
     (thread) => thread.id,
   );
-  expect(agents.map((thread) => thread.id)).toEqual(["glovie", "bot"]);
-  expect(rows.map((thread) => thread.id)).toEqual(["work", "second", "app", "nested", "unloaded"]);
+  expect(agents.map((thread) => thread.id)).toEqual(["glovie", "bot", "app", "aos"]);
+  expect(rows.map((thread) => thread.id)).toEqual(["work", "second", "aos-work", "unloaded"]);
 });
