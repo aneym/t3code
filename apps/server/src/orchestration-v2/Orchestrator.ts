@@ -5323,6 +5323,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    options?: { readonly skipInheritedQueueHold?: boolean },
   ) {
     let projection = yield* getProjectionWithPendingEvents(command.threadId, events);
     if (command.manualContinuationOfRunId !== undefined) {
@@ -5978,7 +5979,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(wakeSkipsHold && worktreeMissingRun === undefined
           ? {}
           : inheritedQueueHold(
-              projection.runs,
+              options?.skipInheritedQueueHold === true ? [] : projection.runs,
               heldRunsToRelease,
               worktreeMissingRun !== undefined || completionBlocked,
             )),
@@ -9165,7 +9166,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           creationSource: "server" as const,
           dispatchMode,
         };
-        yield* dispatchMessage(answer, events, effects);
+        yield* dispatchMessage(answer, events, effects, { skipInheritedQueueHold: true });
         return yield* recordSubagentFollowup(answer, events).pipe(mapDispatchError(answer));
       }
       if (providerSessionId === null) return;
@@ -13224,8 +13225,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
-      if (command.type === "message.dispatch")
+      if (command.type === "message.dispatch" || command.type === "thread.user-input.dismiss") {
         yield* mapDispatchError(command)(startNextQueuedRun(command.threadId));
+      } else if (command.type === "runtime-request.respond") {
+        const effectsForCommand = yield* effectOutbox
+          .listByCommandId(command.commandId)
+          .pipe(mapDispatchError(command));
+        if (
+          !effectsForCommand.some(
+            (effect) => effect.request.type === "provider-runtime.restart-reapproval",
+          )
+        ) {
+          yield* mapDispatchError(command)(startNextQueuedRun(command.threadId));
+        }
+      }
       if (
         command.type === "queue.resume" ||
         command.type === "queued-run.start" ||
@@ -13381,8 +13394,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...readRejection(committed.receipt.error),
       });
     }
-    if (command.type === "message.dispatch")
+    if (
+      command.type === "message.dispatch" ||
+      command.type === "thread.user-input.dismiss" ||
+      (command.type === "runtime-request.respond" &&
+        !plan.effects.some(
+          (effect) => effect.request.type === "provider-runtime.restart-reapproval",
+        ))
+    ) {
       yield* mapDispatchError(command)(startNextQueuedRun(command.threadId));
+    }
     if (
       command.type === "queue.resume" ||
       command.type === "queued-run.start" ||
