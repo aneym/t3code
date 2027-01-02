@@ -34,13 +34,13 @@ function pendingInputQueueRelease(
   );
   if (active === undefined) return [];
   const queued = queuedRunsInDeliveryOrder(projection).filter((run) => run.queueHeld !== true);
+  const nextQueued = queued[0];
   if (
-    queued.length === 0 ||
-    queued[0]?.providerInstanceId !== active.providerInstanceId ||
+    nextQueued === undefined ||
     providerInstanceDisabledForProject(
       settings,
       projection.thread.projectId,
-      active.providerInstanceId,
+      nextQueued.providerInstanceId,
     )
   )
     return [];
@@ -150,7 +150,9 @@ export const makePendingInputQueueRelease = Effect.fn("Orchestrator.makePendingI
         Stream.filter(
           ({ event }) =>
             ((event.type === "run.created" || event.type === "run.updated") &&
-              event.payload.status === "queued") ||
+              (event.payload.status === "queued" ||
+                event.payload.status === "running" ||
+                event.payload.status === "waiting")) ||
             (event.type === "runtime-request.updated" &&
               event.payload.kind === "user_input" &&
               event.payload.status === "pending") ||
