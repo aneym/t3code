@@ -15,6 +15,8 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { textDirection } from "~/textDirection";
 
 export interface SidebarThreadHeaderProps {
+  /** Agent threads belong to the full list, so the calm list leaves their switch out. */
+  showAgentThreadsToggle: boolean;
   showAgentThreads: boolean;
   onToggleAgentThreads: () => void;
   hasProjects: boolean;
@@ -36,6 +38,7 @@ export interface SidebarThreadHeaderProps {
 }
 
 export function SidebarThreadHeader({
+  showAgentThreadsToggle,
   showAgentThreads,
   onToggleAgentThreads,
   hasProjects,
@@ -107,7 +110,7 @@ export function SidebarThreadHeader({
         ) : null}
       </div>
       <div className="flex shrink-0 items-center">
-        {!isSearching ? (
+        {!isSearching && showAgentThreadsToggle ? (
           <SidebarHeaderIconButton
             label={showAgentThreads ? gt`Hide agent threads` : gt`Show all threads`}
             aria-pressed={showAgentThreads}

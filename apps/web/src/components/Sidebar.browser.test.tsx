@@ -57,6 +57,7 @@ import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import { useUiStateStore } from "../uiStateStore";
 import type { Project } from "../types";
+import { CALM_SHOW_ALL_KEY } from "./calm/useCalmSidebar";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
@@ -111,6 +112,9 @@ function project(id: string): Project {
     scripts: [],
   };
 }
+
+// These cases cover the full thread list; the calm list that hides most of it has its own tests.
+window.localStorage.setItem(CALM_SHOW_ALL_KEY, "true");
 
 describe("sidebar header new thread", () => {
   it.each([

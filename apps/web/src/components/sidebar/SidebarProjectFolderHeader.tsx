@@ -50,6 +50,8 @@ export function sidebarFolderRowId(projectKey: string) {
 export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHeader(props: {
   group: SidebarProjectSnapshot;
   collapsed: boolean;
+  /** Leaves the pin out where every project listed is pinned. */
+  hidePin?: boolean;
   hiddenThreads: readonly EnvironmentThreadShell[];
   onDragProject: ((key: string | null) => void) | undefined;
   draggedProject: SidebarProjectSnapshot | undefined;
@@ -163,7 +165,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         >
           {group.displayName}
         </SharedTooltipTrigger>
-        {group.pinned ? (
+        {group.pinned && !props.hidePin ? (
           <PinIcon
             aria-label={gt`Pinned`}
             role="img"

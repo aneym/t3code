@@ -116,6 +116,9 @@ import { isMacPlatform } from "~/lib/utils";
 import { readLocalApi } from "../localApi";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
+import { CalmInbox } from "./calm/CalmInbox";
+import { CalmAllThreadsToggle, CalmProjectsHeader } from "./calm/CalmSections";
+import { useCalmSidebar } from "./calm/useCalmSidebar";
 import { splitPinnedAgents } from "./sidebar/agentChats";
 import {
   SidebarMentions,
@@ -552,6 +555,8 @@ function useSidebarThreads(input: {
   readonly keepEmptyFolders: (group: SidebarProjectSnapshot) => boolean;
   readonly projectByKey: ReadonlyMap<string, EnvironmentProject>;
   readonly renamingThreadKey: string | null;
+  /** Set while the calm sidebar tucks the shelves away: the pinned projects pulled into view. */
+  readonly calmOpenProjects: ReadonlySet<string> | null;
 }) {
   const {
     projectScopeKey,
@@ -576,16 +581,19 @@ function useSidebarThreads(input: {
   );
   // Minute-quantized clocks would delay second-precise snooze wakes by up to a minute.
   const snoozeWakeClock = useSnoozeWakeClock(threads);
-  const [settledShelfExpanded, setSettledShelfExpanded] = useLocalStorage(
+  const calmOpenProjects = input.calmOpenProjects;
+  const [storedSettledShelfExpanded, setSettledShelfExpanded] = useLocalStorage(
     SETTLED_SHELF_EXPANDED_KEY,
     false,
     Schema.Boolean,
   );
-  const [snoozedShelfExpanded, setSnoozedShelfExpanded] = useLocalStorage(
+  const settledShelfExpanded = storedSettledShelfExpanded && calmOpenProjects === null;
+  const [storedSnoozedShelfExpanded, setSnoozedShelfExpanded] = useLocalStorage(
     SNOOZED_SHELF_EXPANDED_KEY,
     false,
     Schema.Boolean,
   );
+  const snoozedShelfExpanded = storedSnoozedShelfExpanded && calmOpenProjects === null;
   const [workingShelfExpanded, setWorkingShelfExpanded] = useLocalStorage(
     WORKING_SHELF_EXPANDED_KEY,
     false,
@@ -663,10 +671,13 @@ function useSidebarThreads(input: {
     folderGroups === null
       ? null
       : groupSidebarThreadsByProject(folderGroups, activeThreads, keepEmpty).map((folder) => {
-          const collapsed = !resolveProjectExpanded(
-            projectExpandedById,
-            sidebarFolderExpansionKeys(folder.group),
-          );
+          const collapsed =
+            calmOpenProjects === null
+              ? !resolveProjectExpanded(
+                  projectExpandedById,
+                  sidebarFolderExpansionKeys(folder.group),
+                )
+              : !calmOpenProjects.has(folder.group.projectKey);
           const showAll = !collapsed && showAllFolderKeys.has(folder.group.projectKey);
           // A closed folder previews nothing; either way the open thread stays listed.
           const previewCount = collapsed ? 0 : PROJECT_FOLDER_PREVIEW_COUNT;
@@ -686,9 +697,20 @@ function useSidebarThreads(input: {
             canShowLess: showAll && hidden.length > 0,
           };
         });
+  // The calm list has no folder for the open thread of an unpinned project; it stands on its own.
+  const folderThreadSet = new Set(
+    groupSidebarThreadsByProject(folderGroups ?? [], activeThreads, keepEmpty).flatMap(
+      (folder) => folder.threads,
+    ),
+  );
+  const looseThreads =
+    calmOpenProjects === null
+      ? EMPTY_THREADS
+      : activeThreads.filter((thread) => !folderThreadSet.has(thread));
   const orderedThreads = [
     ...agentThreads,
     ...pinnedThreads,
+    ...looseThreads,
     ...(projectFolders === null
       ? activeThreads
       : projectFolders.flatMap((folder) => folder.threads)),
@@ -741,6 +763,7 @@ function useSidebarThreads(input: {
     workingShelfExpanded,
     toggleWorkingShelf: () => setWorkingShelfExpanded((value) => !value),
     projectFolders,
+    looseThreads,
     toggleProjectFolder: (group: SidebarProjectSnapshot) => {
       const keys = sidebarFolderExpansionKeys(group);
       setProjectExpanded(keys, !resolveProjectExpanded(projectExpandedById, keys));
@@ -1291,10 +1314,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeRowThreadKey,
     failuresSince || firstOpen,
   );
+  const calm = useCalmSidebar({
+    threads: filteredThreads,
+    // Agents' own threads reach the Inbox only when they need the user, listed or not.
+    inboxThreads:
+      showAgentThreads || isSearchingThreads
+        ? sidebarThreads(threads, false, routeRowThreadKey, failuresSince || firstOpen)
+        : filteredThreads,
+    projectGroups,
+    openKey: routeRowThreadKey,
+    renamingKey: renamingThreadKey,
+    delegatedUnderParent,
+    suspended: isSearchingThreads || chosenProjectGroups.length > 0,
+  });
   const listedThreads =
     promotingDraftThreadKeys.length === 0
-      ? filteredThreads
-      : filteredThreads.map((thread) =>
+      ? calm.listed
+      : calm.listed.map((thread) =>
           promotingDraftThreadKeys.includes(threadShellKey(thread))
             ? asLaunchingThread(thread)
             : thread,
@@ -1525,6 +1561,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     workingShelfExpanded,
     toggleWorkingShelf,
     projectFolders,
+    looseThreads,
     toggleProjectFolder,
     toggleProjectFolderShowAll,
     renderedSettledThreads,
@@ -1547,16 +1584,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     delegatedUnderParent,
     routeRowThreadKey,
     departingThreadKey,
-    folderGroups: boringSidebarEnabled
-      ? scopedProjectGroups.length === 0
-        ? // An archived project keeps a folder for its active threads, below the rest.
-          [...scopeGroups, ...projectGroups.filter((project) => project.archived)]
-        : scopedProjectGroups
-      : null,
+    folderGroups: calm.active
+      ? calm.drawerProjects
+      : boringSidebarEnabled
+        ? scopedProjectGroups.length === 0
+          ? // An archived project keeps a folder for its active threads, below the rest.
+            [...scopeGroups, ...projectGroups.filter((project) => project.archived)]
+          : scopedProjectGroups
+        : null,
     keepEmptyFolders: (group) =>
       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
     projectByKey,
     renamingThreadKey,
+    calmOpenProjects: calm.active ? calm.openProjects : null,
   });
 
   const setThreadGroups = useSetThreadGroups();
@@ -1688,12 +1728,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const settledThreadKeysRef = useRef(settledThreadKeys);
   const snoozedThreadKeysRef = useRef(snoozedThreadKeys);
 
-  const { draftIds, routeDraftComposer } = useSidebarDrafts(
+  const { draftIds: allDraftIds, routeDraftComposer } = useSidebarDrafts(
     scopedProjectKeys,
     routeDraftIdForRows,
     draftTerminalLabels,
     excludedEnvironmentIds,
   );
+  const draftIds = calm.active
+    ? allDraftIds.filter((draftId) => draftId === routeDraftIdForRows)
+    : allDraftIds;
   // Draft rows sit above the threads, so jumps and traversal reach them first.
   // Search hides them, so they drop out while it is open.
   const listedDraftIds = showThreadList ? draftIds : EMPTY_DRAFT_IDS;
@@ -2533,6 +2576,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Subscribe to draft content only when an otherwise empty sidebar could toggle its empty state.
   const canShowEmptyState =
     showThreadList &&
+    (!calm.active || projects.length === 0) &&
     draftIds.length === 0 &&
     !hasProjectFolders &&
     agentThreads.length +
@@ -2588,6 +2632,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       });
     // Boring mode keeps a pinned open project or one the user filtered to, so it can start a thread.
     if (
+      !calm.active &&
       !hasProjectFolders &&
       pinnedThreads.length +
         activeThreads.length +
@@ -3877,6 +3922,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 }}
               >
                 <SidebarThreadHeader
+                  showAgentThreadsToggle={!calm.active}
                   showAgentThreads={showAgentThreads}
                   onToggleAgentThreads={() => setShowAgentThreads((show) => !show)}
                   hasProjects={projects.length > 0 || excludedIds.length > 0}
@@ -4133,6 +4179,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             </div>
           ) : null}
           {showThreadList ? (
+            <CalmInbox
+              items={calm.inbox}
+              projectByKey={projectByKey}
+              onOpen={(threadRef) => void navigateToThread(threadRef)}
+              onDismiss={(item) => {
+                if (item.kind === "needs") calm.dismissRequest(item);
+                else {
+                  const now = new Date().toISOString();
+                  const completedAt = item.thread.latestRun?.completedAt ?? now;
+                  acknowledgeWoke(
+                    scopeThreadRef(item.thread.environmentId, item.thread.id),
+                    completedAt > now ? completedAt : now,
+                  );
+                }
+              }}
+            />
+          ) : null}
+          {showThreadList ? (
             <DndContext
               sensors={dndSensors}
               autoScroll={isContextDrag ? false : SIDEBAR_AUTO_SCROLL}
@@ -4198,7 +4262,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           ? folderRowsMultiline
                             ? "folder-multiline"
                             : "folder"
-                          : isCard
+                          : isCard && !calm.active
                             ? "card"
                             : "slim";
                       return (
@@ -4419,7 +4483,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
                         continue;
                       }
+                      // The calm list ends with the projects; the shelves are under All threads.
+                      if (calm.active && item.marker.startsWith("settled-")) continue;
+                      if (calm.active && item.marker === "snoozed-header") continue;
                       if (projectFolders !== null && item.marker === "active-placeholder") {
+                        if (calm.active) {
+                          for (const thread of looseThreads) {
+                            items.push(renderThreadRow(thread, "active"));
+                          }
+                          items.push(
+                            <CalmProjectsHeader
+                              key="calm-projects"
+                              expanded={calm.drawerOpen}
+                              onToggle={calm.toggleDrawer}
+                              projects={projectGroups}
+                              canPin={canPinProject}
+                              onSetPinned={setProjectGroupPinned}
+                            />,
+                          );
+                        }
                         for (const folder of projectFolders) {
                           const folderRow = sidebarFolderRowId(folder.group.projectKey);
                           const showMore = !folder.collapsed && folder.hiddenThreads.length > 0;
@@ -4432,7 +4514,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               onDragProject={manualProjectOrder ? setDraggedProjectKey : undefined}
                               draggedProject={draggedProject}
                               onDropProject={dropProject}
-                              onToggle={toggleProjectFolder}
+                              hidePin={calm.active}
+                              onToggle={calm.active ? calm.toggleProject : toggleProjectFolder}
                               onNewThread={startThreadInProjectFolder}
                               onContextMenu={handleProjectFolderContextMenu}
                             />,
@@ -4626,6 +4709,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 </ul>
               </SidebarSortableContext>
             </DndContext>
+          ) : null}
+          {showThreadList && projects.length > 0 && scopedProjectGroups.length === 0 ? (
+            <CalmAllThreadsToggle
+              showAll={calm.showAll}
+              hiddenCount={calm.hiddenCount + allDraftIds.length - draftIds.length}
+              onToggle={() => {
+                calm.toggleShowAll();
+                scrollSidebarToTop(sidebarContentRef.current);
+              }}
+            />
           ) : null}
         </SidebarGroup>
       </SidebarContent>

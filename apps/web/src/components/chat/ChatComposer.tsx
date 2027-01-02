@@ -526,6 +526,8 @@ export interface ChatComposerProps {
   bannerItems: readonly ComposerBannerStackItem[];
   /** The Scroll to end button is showing just above the composer, where the level pill floats. */
   scrollToEndShown?: boolean;
+  /** Returns to the live end and follows it again. */
+  onScrollToEnd?: (animated?: boolean) => void;
   resumeCompactionTokens: number | null;
   keepFullHistory: boolean;
   onToggleKeepFullHistory: () => void;
@@ -3197,6 +3199,27 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const onComposerCommandKey = (key: string, event: KeyboardEvent, isTaskItem?: boolean) => {
     if (key === "Escape" && composerSendHeld && !event.isComposing) {
       cancelHeldSend();
+      return true;
+    }
+    if (
+      key === "Enter" &&
+      !event.isComposing &&
+      !event.shiftKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      props.scrollToEndShown &&
+      props.onScrollToEnd &&
+      !composerMenuOpen &&
+      !activePendingProgress &&
+      !isComposerApprovalState &&
+      !isEditingQueuedMessage &&
+      promptRef.current.trim().length === 0 &&
+      !composerDraftHasUserContent(getComposerDraft(composerDraftTarget)) &&
+      countPreparingComposerImages(attachmentTargetKey) === 0
+    ) {
+      // Nothing to send while reading further up: Enter goes back to the live end.
+      props.onScrollToEnd(true);
       return true;
     }
     return composerCommandKeyHandler({

@@ -263,6 +263,8 @@ export function useTimelineFollow(input: TimelineFollowInput) {
       (current.mode === "following" || current.atEnd)
     );
   };
+  /** The reader scrolled up and left the live end. */
+  const isReadingAway = () => readFollow().mode !== "following" && !isTimelineAtLogicalEnd();
   const visitScrollRef = useRef<VisitScrollState | null>(null);
   /** Only from handlers: the bookkeeping of the visit they run in. */
   const visitScroll = () => {
@@ -375,6 +377,10 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     });
   };
   const scrollToEndStable = useStableCallback(scrollToEnd);
+  /** After a send: shows it to a reader at the end, and leaves one further up in place. */
+  const scrollToEndAfterSend = useStableCallback(() => {
+    if (!isReadingAway()) scrollToEnd();
+  });
 
   const boundaryScrollRef = useRef<{
     key: "Home" | "End";
@@ -625,6 +631,8 @@ export function useTimelineFollow(input: TimelineFollowInput) {
 
   /** Arms the anchor for a message the user just sent, before its run exists. */
   const anchorNewTurn = (threadKey: string, messageId: MessageId) => {
+    // Someone reading further up keeps their place; the message lands below.
+    if (isReadingAway()) return;
     if (boundaryScrollRef.current?.visit === visit) cancelBoundaryScroll();
     followStore.dispatch(visit, { type: "followEnd" });
     visitScroll().showScrollDebouncer.cancel();
@@ -639,6 +647,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     onComposerPageScrollKeyUpStable,
     onComposerPageScrollReleaseStable,
     scrollToEnd: scrollToEndStable,
+    scrollToEndAfterSend,
     onTimelineAnchorReadyStable,
     onTimelineAnchorSizeChangedStable,
     onTimelineFooterGrowStable,
